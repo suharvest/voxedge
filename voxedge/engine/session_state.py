@@ -46,6 +46,9 @@ class SessionState:
     # checkpoint and self-terminates.
     llm_barged: bool = False
     tts_flush: bool = False
+    # Monotonic TTS turn epoch; bumped on abort/barge-in so stale queued
+    # sentences, queued flushes, and in-flight frames drop atomically.
+    tts_epoch: int = 0
     tts_started: bool = False
     # M1: per-ASR-turn wall-clock deadline anchor (loop time, app/main.py:2790).
     asr_turn_started_at: Optional[float] = None

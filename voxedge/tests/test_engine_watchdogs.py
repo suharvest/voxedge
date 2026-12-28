@@ -61,13 +61,13 @@ async def test_m1_asr_turn_timeout_cancels_and_errors():
     # speech_end → the turn never endpoints on its own.
     for _ in range(3):
         await transport.feed_audio(_pcm(loud=True))
-    # Do NOT end_input immediately — keep the audio loop alive a touch so the
-    # turn stays active past the deadline. The asr_out_task watchdog fires
-    # regardless once elapsed > 0.2s.
+    # Do NOT end_input immediately — keep the audio loop alive while engine.run
+    # is active so the turn stays open past the 0.2s deadline and M1 fires.
+    run_task = asyncio.create_task(engine.run(transport))
     await asyncio.sleep(0.4)
     transport.end_input()
 
-    events, _ = await _run(transport, engine.run(transport))
+    events, _ = await _run(transport, run_task)
     types = [e["type"] for e in events]
 
     # The deadline error was surfaced.

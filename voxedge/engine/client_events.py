@@ -57,13 +57,13 @@ class _ClientEvents:
                         state.asr_session_closed = True
                 elif typ == CLIENT_ABORT:
                     sess._pending_response_text = None
-                    # _bargein_tts now owns the full TTS cleanup (cancel synth +
-                    # LLM turn, drain queue, reset buffer) for both barge-in
-                    # paths. Here we additionally cancel the ASR turn — the user
-                    # explicitly aborted, so (unlike VAD SPEECH_START) no new
-                    # utterance is being opened.
-                    await sess._bargein_tts()
-                    if sess._asr_mgr is not None and state.asr_active:
+                    cancel_reason = str(payload.get("reason") or "client_cancelled")
+                    # _bargein_tts owns the full TTS cleanup (epoch bump,
+                    # cancel synth + LLM turn, drain queue, reset buffer,
+                    # close active V2 response) for both barge-in paths.
+                    await sess._bargein_tts(cancel_reason=cancel_reason)
+                    keep_asr = bool(payload.get("keep_asr"))
+                    if not keep_asr and sess._asr_mgr is not None and state.asr_active:
                         await sess._asr_mgr.cancel("abort")
                         state.deactivate_asr()
                 elif typ == CLIENT_TOOL_RESULT:

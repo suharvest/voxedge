@@ -14,6 +14,7 @@ Two modes:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json as _json
 from abc import ABC, abstractmethod
 from typing import AsyncIterator, Optional
@@ -50,6 +51,12 @@ class Transport(ABC):
     async def close(self, code: Optional[int] = None, reason: Optional[str] = None) -> None:
         """Close the channel."""
         ...
+
+    async def cancel_active_response(self, reason: str = "client_cancelled") -> None:
+        """Optional hook for protocol-aware transports (e.g. Realtime V2) to
+        explicitly close an active response as cancelled on abort/barge-in so
+        the next turn begins with a fresh response_id."""
+        return None
 
 
 # A sentinel pushed onto the in-process queues to signal end-of-stream.
@@ -269,6 +276,39 @@ class WebSocketTransport(Transport):
 
     async def send_event(self, event: dict) -> None:
         await self._ws.send_json(event)
+
+    async def cancel_active_response(self, reason: str = "client_cancelled") -> None:
+        """Close any active Realtime V2 response independently on abort/barge-in.
+
+        Supports either an explicit ``ws.cancel_active_response(reason)`` hook
+        or duck-typing the ``_RealtimeV2WebSocketProxy`` (``_adapter`` + ``_ws``)
+        used by seeed-local-voice. No-op for plain V1 WebSockets.
+        """
+        cancel_fn = getattr(self._ws, "cancel_active_response", None)
+        if callable(cancel_fn):
+            res = cancel_fn(reason)
+            if inspect.isawaitable(res):
+                await res
+            return
+        adapter = getattr(self._ws, "_adapter", None)
+        raw_ws = getattr(self._ws, "_ws", None)
+        if adapter is None or raw_ws is None:
+            return
+        if getattr(adapter, "active_response_id", None) is None:
+            return
+        mark_cancelled = getattr(adapter, "mark_cancelled", None)
+        finish_response = getattr(adapter, "_finish_response", None)
+        if callable(mark_cancelled) and callable(finish_response):
+            existing_status = getattr(adapter, "active_status", None)
+            existing_reason = getattr(adapter, "active_reason", None)
+            if not (
+                reason == "client_cancelled"
+                and existing_status == "cancelled"
+                and existing_reason
+            ):
+                mark_cancelled(reason)
+            for event in finish_response():
+                await raw_ws.send_json(event)
 
     async def close(self, code: Optional[int] = None, reason: Optional[str] = None) -> None:
         self._closed = True

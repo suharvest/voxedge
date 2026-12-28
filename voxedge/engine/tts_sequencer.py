@@ -298,6 +298,36 @@ def _to_speakable(text: str, *, language: str | None = None) -> str:
     return s if _SPEAKABLE_RE.search(s) else ""
 
 
+_TTS_FLUSH = object()
+_TTS_EOF = object()
+
+
+async def _reap_subtask(sub_task: asyncio.Task) -> None:
+    """Cancel and reap ``sub_task`` without ever swallowing parent cancel.
+
+    ``asyncio.wait({sub_task})`` never propagates ``sub_task``'s own
+    ``CancelledError`` or exception to the caller, so any ``CancelledError``
+    raised here comes exclusively from the parent task being cancelled. On
+    parent cancel, wait for ``sub_task`` to finish unwinding, then re-raise.
+    """
+    if not sub_task.done():
+        sub_task.cancel()
+    try:
+        await asyncio.wait({sub_task})
+    except asyncio.CancelledError:
+        while not sub_task.done():
+            try:
+                await asyncio.shield(asyncio.wait({sub_task}))
+            except asyncio.CancelledError:
+                continue
+        raise
+    if not sub_task.cancelled():
+        try:
+            sub_task.result()
+        except Exception:
+            pass
+
+
 class _TTSChannel:
     """Owns the TTS sentence queue + chunk buffer and the synth consumer loop.
 
@@ -305,94 +335,175 @@ class _TTSChannel:
     ``_bargein_tts`` previously poked ``self._tts_q`` / ``self._tts_buffer`` /
     ``state.tts_flush`` directly from four places; they now go through these
     methods, so the TTS write surface is one object. Holds a back-ref to the
-    owning Session for backend/state access; every method is a 1:1 behaviour
-    port of the code it replaced."""
+    owning Session for backend/state access."""
 
     def __init__(self, sess: "Session"):
         self._sess = sess
         self.q: asyncio.Queue = asyncio.Queue()
         self.buffer = sess._make_tts_buffer() if sess._tts_be else None
+        self._bargein_cancelled_task: asyncio.Task | None = None
 
-    async def enqueue_text(self, chunk: str) -> None:
+    async def enqueue_text(
+        self, chunk: str, *, epoch: int | None = None
+    ) -> None:
         """Add assistant / preamble / client text to the sentence buffer and
-        push any completed sentences to the synth queue (was
-        ``_enqueue_tts_text`` and the inline ``buffer.add`` loops)."""
+        push any completed sentences to the synth queue.
+
+        When ``epoch`` is supplied (bound at producer turn start), any chunk
+        arriving after ``state.tts_epoch`` has advanced (barge-in/abort) is
+        dropped immediately without mutating ``self.buffer`` or ``self.q``.
+        """
         if not chunk or self.buffer is None:
             return
+        if epoch is not None and epoch != self._sess.state.tts_epoch:
+            return
+        cur_epoch = self._sess.state.tts_epoch if epoch is None else epoch
         for sentence in self.buffer.add(chunk):
-            await self._put_speakable(sentence)
+            await self._put_speakable(sentence, epoch=cur_epoch)
 
-    async def flush_and_signal(self) -> None:
-        """Flush the buffer remainder to the queue and signal end-of-input so
-        the consumer drains then emits its terminal ``tts_done`` — the
-        ``for s in buffer.flush(): q.put(s)`` + ``state.tts_flush = True`` pair
-        that was repeated at six sites."""
+    async def flush_and_signal(self, *, epoch: int | None = None) -> None:
+        """Flush the buffer remainder to the queue and push an epoch-tagged
+        ordinary flush sentinel so consecutive flushes never coalesce and
+        aborts invalidate stale flushes cleanly."""
+        if epoch is not None and epoch != self._sess.state.tts_epoch:
+            return
+        cur_epoch = self._sess.state.tts_epoch if epoch is None else epoch
         if self.buffer is not None:
             for sentence in self.buffer.flush():
-                await self._put_speakable(sentence)
+                await self._put_speakable(sentence, epoch=cur_epoch)
         self._sess.state.tts_flush = True
+        await self.q.put((cur_epoch, _TTS_FLUSH))
 
-    async def _put_speakable(self, sentence: str) -> None:
+    def signal_close_flush(self) -> None:
+        """Enqueue the terminal ``_TTS_EOF`` sentinel when inbound streams close.
+
+        Distinct from ``_TTS_FLUSH``: ordinary flushes emit ``tts_done`` in
+        order without terminating the consumer loop, whereas ``_TTS_EOF`` exits
+        only after every preceding sentence and ordinary flush has drained.
+        """
+        self.q.put_nowait(_TTS_EOF)
+
+    async def _put_speakable(self, sentence: str, *, epoch: int | None = None) -> None:
         """Queue a sentence for synthesis, dropping markup-only fragments.
 
         Single choke point for both enqueue paths: nothing reaches the synth
         queue that the backend can only answer with silence.
         """
-        speakable = _to_speakable(sentence)
+        speakable = _to_speakable(
+            sentence, language=self._sess.engine.tts_language
+        )
         if not speakable:
             logger.debug("voxedge tts: dropped non-speakable fragment %r", sentence[:40])
             return
-        await self.q.put(speakable)
+        item_epoch = self._sess.state.tts_epoch if epoch is None else epoch
+        await self.q.put((item_epoch, speakable))
 
     def interrupt_synth(self) -> None:
-        """Barge-in step 1: stop the in-flight synth task + signal its stop
-        event. Ordered BEFORE the LLM wind-down."""
+        """Barge-in step 1: bump tts_epoch to invalidate in-flight sends, then
+        stop the in-flight synth task + signal its stop event. Ordered BEFORE
+        the LLM wind-down."""
         state = self._sess.state
+        state.tts_epoch += 1
         t = state.current_tts_task
         if t is not None and not t.done():
+            self._bargein_cancelled_task = t
             t.cancel()
         stop = state.current_tts_stop
         if stop is not None:
             stop.set()
 
     def drain_and_reset(self) -> None:
-        """Barge-in step 3: discard queued sentences + rebuild the buffer so
-        nothing stale plays, and clear the flush signal. Ordered AFTER the LLM
-        wind-down so the turn can't re-enqueue a sentence between drain
-        iterations (#5)."""
+        """Barge-in step 3: bump tts_epoch, discard queued sentences/flushes,
+        reset + rebuild the buffer so nothing stale plays, and clear the flush
+        signal. Ordered AFTER the LLM wind-down so the turn can't re-enqueue a
+        sentence between drain iterations (#5)."""
+        state = self._sess.state
+        state.tts_epoch += 1
+        saw_eof = False
         while not self.q.empty():
             try:
-                self.q.get_nowait()
+                item = self.q.get_nowait()
+                if item is _TTS_EOF:
+                    saw_eof = True
             except asyncio.QueueEmpty:
                 break
+        if saw_eof:
+            self.q.put_nowait(_TTS_EOF)
+        if self.buffer is not None:
+            reset_fn = getattr(self.buffer, "reset", None)
+            if callable(reset_fn):
+                reset_fn()
         if self._sess._tts_be is not None:
             self.buffer = self._sess._make_tts_buffer()
-        self._sess.state.tts_flush = False
+        state.tts_flush = False
 
     async def run(self) -> None:
         """Synth consumer loop (was ``Session._tts_out_task``, app/main.py:
-        3207-3432). Dequeues sentences, streams each through the TTS backend
-        with per-chunk + per-sentence watchdogs, and emits the close-out
-        ``tts_done``."""
+        3207-3432). Dequeues epoch-tagged sentences and flush sentinels,
+        streams each through the TTS backend with per-chunk + per-sentence
+        watchdogs, and emits the close-out ``tts_done``."""
         sess = self._sess
         state = sess.state
         multi = sess.engine.multi_utterance
         sr_header_sent = False
+        exit_flush_epoch: int | None = None
+        single_shot_done_sent = False
         while not state.client_closed:
-            # Exit / per-turn done when flush + drained (app/main.py:3217-3233).
-            if state.tts_flush and self.q.empty():
-                if multi and not state.asr_session_closed:
-                    state.tts_flush = False
-                    if not state.client_closed:
-                        await sess._send_event({
-                            "type": SERVER_TTS_DONE,
-                            "session_complete": False,
-                        })
-                    continue
-                break
+            # Use asyncio.wait instead of asyncio.wait_for: in Python 3.10,
+            # wait_for swallows parent CancelledError if q.get() finishes on
+            # the same tick (bpo-42130), which would emit a spurious tts_done
+            # after cancellation. asyncio.wait always raises parent cancel.
+            get_task = asyncio.create_task(self.q.get())
             try:
-                sentence = await asyncio.wait_for(self.q.get(), timeout=0.2)
-            except asyncio.TimeoutError:
+                done_get, _ = await asyncio.wait({get_task}, timeout=0.2)
+            except asyncio.CancelledError:
+                if not get_task.done():
+                    get_task.cancel()
+                while not get_task.done():
+                    try:
+                        await asyncio.shield(asyncio.wait({get_task}))
+                    except asyncio.CancelledError:
+                        continue
+                if not get_task.cancelled():
+                    try:
+                        get_task.result()
+                    except Exception:
+                        pass
+                raise
+            if get_task not in done_get:
+                await _reap_subtask(get_task)
+                if not get_task.cancelled() and get_task.exception() is None:
+                    queued_item = get_task.result()
+                else:
+                    # Never exit on an empty-queue timeout: slow LLM/ASR
+                    # producers may still be generating after inbound close.
+                    # Only _TTS_EOF ends the loop cleanly.
+                    continue
+            else:
+                queued_item = get_task.result()
+
+            if queued_item is _TTS_EOF:
+                exit_flush_epoch = state.tts_epoch
+                break
+
+            if isinstance(queued_item, tuple) and len(queued_item) == 2:
+                item_epoch, sentence = queued_item
+            else:
+                item_epoch, sentence = state.tts_epoch, queued_item
+
+            if item_epoch != state.tts_epoch:
+                continue
+
+            if sentence is _TTS_FLUSH:
+                if self.q.empty() and not state.asr_session_closed:
+                    state.tts_flush = False
+                if not state.client_closed:
+                    payload = {"type": SERVER_TTS_DONE}
+                    if multi:
+                        payload["session_complete"] = False
+                    sent = await sess._send_event(payload, tts_epoch=item_epoch)
+                    if sent and not multi:
+                        single_shot_done_sent = True
                 continue
 
             audio_queue: asyncio.Queue = asyncio.Queue()
@@ -436,18 +547,37 @@ class _TTSChannel:
 
             chunk_timeout_s = sess._tts_chunk_timeout_s
 
-            async def drain(s: str, ev: threading.Event, aq: asyncio.Queue):
+            async def drain(
+                s: str,
+                ev: threading.Event,
+                aq: asyncio.Queue,
+                _item_epoch: int,
+            ):
                 nonlocal sr_header_sent
-                # Mirrors app/main.py:3283-3361 drain().
-                if not sr_header_sent:
-                    sr = sess._tts_be.sample_rate
-                    await sess._send_audio(struct.pack("<I", sr))
-                    sr_header_sent = True
-                await sess._send_event({"type": SERVER_TTS_STARTED, "sentence": s})
+                if ev.is_set() or _item_epoch != state.tts_epoch:
+                    return
                 # Slot acquire: a TTS synth is the GPU-heavy op; in
                 # serialized/exclusive mode it must not overlap an ASR finalize.
                 # Held across the whole synth so the synth thread runs alone.
                 async with sess._acquire("tts"):
+                    if ev.is_set() or _item_epoch != state.tts_epoch:
+                        return
+                    if not sr_header_sent:
+                        sr = sess._tts_be.sample_rate
+                        if not await sess._send_audio(
+                            struct.pack("<I", sr), tts_epoch=_item_epoch
+                        ):
+                            return
+                        sr_header_sent = True
+                    if ev.is_set() or _item_epoch != state.tts_epoch:
+                        return
+                    if not await sess._send_event(
+                        {"type": SERVER_TTS_STARTED, "sentence": s},
+                        tts_epoch=_item_epoch,
+                    ):
+                        return
+                    if ev.is_set() or _item_epoch != state.tts_epoch:
+                        return
                     sess._loop.run_in_executor(None, _run_synth, s, ev, aq)
                     state.tts_started = True
                     # M3: per-chunk watchdog — a wedged backend that produces no
@@ -476,39 +606,88 @@ class _TTSChannel:
                         if isinstance(item, tuple) and item[0] == "__error__":
                             await sess._send_error(f"tts: {item[1]}")
                             break
-                        await sess._send_audio(item)
-                await sess._send_event({"type": SERVER_TTS_SENTENCE_DONE, "sentence": s})
+                        if ev.is_set() or _item_epoch != state.tts_epoch:
+                            ev.set()
+                            break
+                        if not await sess._send_audio(item, tts_epoch=_item_epoch):
+                            ev.set()
+                            break
+                if _item_epoch == state.tts_epoch:
+                    await sess._send_event(
+                        {"type": SERVER_TTS_SENTENCE_DONE, "sentence": s},
+                        tts_epoch=_item_epoch,
+                    )
 
-            task = asyncio.create_task(drain(sentence, stop_event, audio_queue))
+            task = asyncio.create_task(
+                drain(sentence, stop_event, audio_queue, item_epoch)
+            )
             state.current_tts_task = task
             # M3: outer per-sentence wall-clock deadline. Covers wedges BEFORE
             # the first chunk watchdog can fire (e.g. a backend that hangs in
             # generate_streaming setup before yielding) (app/main.py:3382-3409).
+            # Use asyncio.wait (Python 3.10+ safe, no Task.cancelling() needed):
+            # - internal barge-in cancelling child ``task`` returns ``task`` in
+            #   ``done`` with ``task.cancelled() == True`` without raising
+            #   CancelledError into this consumer coroutine;
+            # - external cancellation of this consumer coroutine raises
+            #   CancelledError directly into ``except asyncio.CancelledError``,
+            #   which ALWAYS cleans up ``task`` and re-raises.
             sentence_timeout_s = sess._tts_sentence_timeout_s
             try:
-                await asyncio.wait_for(task, timeout=sentence_timeout_s)
-            except asyncio.TimeoutError:
-                logger.warning(
-                    "voxedge tts: per-sentence deadline %.1fs exceeded for "
-                    "sentence=%r — cancelling drain", sentence_timeout_s, sentence[:80],
+                done, _pending = await asyncio.wait(
+                    {task}, timeout=sentence_timeout_s
                 )
-                stop_event.set()
-                task.cancel()
-                try:
-                    await task
-                except (asyncio.CancelledError, Exception):
-                    pass
-                if not state.client_closed:
+                if task not in done:
+                    logger.warning(
+                        "voxedge tts: per-sentence deadline %.1fs exceeded for "
+                        "sentence=%r — cancelling drain",
+                        sentence_timeout_s, sentence[:80],
+                    )
+                    stop_event.set()
+                    await _reap_subtask(task)
+                    if not state.client_closed:
+                        try:
+                            await sess._send_error(
+                                f"tts: per-sentence deadline "
+                                f"{sentence_timeout_s:.0f}s exceeded"
+                            )
+                        except Exception:
+                            logger.exception(
+                                "voxedge send_error after tts deadline failed"
+                            )
+                elif task.cancelled():
+                    # Child synth task cancelled (barge-in via interrupt_synth):
+                    # stop synth thread and drain residual chunks, then keep
+                    # consuming future turns.
+                    if self._bargein_cancelled_task is task:
+                        self._bargein_cancelled_task = None
+                    stop_event.set()
                     try:
-                        await sess._send_error(
-                            f"tts: per-sentence deadline "
-                            f"{sentence_timeout_s:.0f}s exceeded"
-                        )
-                    except Exception:
-                        logger.exception("voxedge send_error after tts deadline failed")
+                        while True:
+                            item = audio_queue.get_nowait()
+                            if item is None:
+                                break
+                    except asyncio.QueueEmpty:
+                        pass
+                else:
+                    # Propagate any unexpected exception raised by drain().
+                    task.result()
             except asyncio.CancelledError:
-                # Barge-in: stop synth + drain residual chunks (app/main.py:3410-3420).
+                # Parent consumer task itself was cancelled — always reap the
+                # child synth task cleanly and re-raise (never swallow parent cancel).
                 stop_event.set()
+                if not task.done():
+                    task.cancel()
+                while not task.done():
+                    try:
+                        await asyncio.shield(asyncio.wait({task}))
+                    except asyncio.CancelledError:
+                        continue
+                if not task.cancelled():
+                    try:
+                        task.result()
+                    except Exception:
+                        pass
                 try:
                     while True:
                         item = audio_queue.get_nowait()
@@ -516,13 +695,22 @@ class _TTSChannel:
                             break
                 except asyncio.QueueEmpty:
                     pass
+                raise
             finally:
+                if self._bargein_cancelled_task is task:
+                    self._bargein_cancelled_task = None
                 state.current_tts_task = None
                 state.current_tts_stop = None
 
         # Session-final tts_done (app/main.py:3424-3432).
         if not state.client_closed:
-            payload = {"type": SERVER_TTS_DONE}
             if multi:
-                payload["session_complete"] = True
-            await sess._send_event(payload)
+                await sess._send_event(
+                    {"type": SERVER_TTS_DONE, "session_complete": True},
+                    tts_epoch=exit_flush_epoch,
+                )
+            elif not single_shot_done_sent:
+                await sess._send_event(
+                    {"type": SERVER_TTS_DONE},
+                    tts_epoch=exit_flush_epoch,
+                )
