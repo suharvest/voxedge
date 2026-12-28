@@ -299,6 +299,7 @@ def _to_speakable(text: str, *, language: str | None = None) -> str:
 
 
 _TTS_FLUSH = object()
+_TTS_EOF = object()
 
 
 class _TTSChannel:
@@ -315,20 +316,31 @@ class _TTSChannel:
         self.q: asyncio.Queue = asyncio.Queue()
         self.buffer = sess._make_tts_buffer() if sess._tts_be else None
 
-    async def enqueue_text(self, chunk: str) -> None:
+    async def enqueue_text(
+        self, chunk: str, *, epoch: int | None = None
+    ) -> None:
         """Add assistant / preamble / client text to the sentence buffer and
-        push any completed sentences to the synth queue."""
+        push any completed sentences to the synth queue.
+
+        When ``epoch`` is supplied (bound at producer turn start), any chunk
+        arriving after ``state.tts_epoch`` has advanced (barge-in/abort) is
+        dropped immediately without mutating ``self.buffer`` or ``self.q``.
+        """
         if not chunk or self.buffer is None:
             return
-        cur_epoch = self._sess.state.tts_epoch
+        if epoch is not None and epoch != self._sess.state.tts_epoch:
+            return
+        cur_epoch = self._sess.state.tts_epoch if epoch is None else epoch
         for sentence in self.buffer.add(chunk):
             await self._put_speakable(sentence, epoch=cur_epoch)
 
-    async def flush_and_signal(self) -> None:
+    async def flush_and_signal(self, *, epoch: int | None = None) -> None:
         """Flush the buffer remainder to the queue and push an epoch-tagged
-        flush sentinel so consecutive flushes never coalesce and aborts
-        invalidate stale flushes cleanly."""
-        cur_epoch = self._sess.state.tts_epoch
+        ordinary flush sentinel so consecutive flushes never coalesce and
+        aborts invalidate stale flushes cleanly."""
+        if epoch is not None and epoch != self._sess.state.tts_epoch:
+            return
+        cur_epoch = self._sess.state.tts_epoch if epoch is None else epoch
         if self.buffer is not None:
             for sentence in self.buffer.flush():
                 await self._put_speakable(sentence, epoch=cur_epoch)
@@ -336,8 +348,13 @@ class _TTSChannel:
         await self.q.put((cur_epoch, _TTS_FLUSH))
 
     def signal_close_flush(self) -> None:
-        """Enqueue an epoch-tagged flush sentinel when inbound streams close."""
-        self.q.put_nowait((self._sess.state.tts_epoch, _TTS_FLUSH))
+        """Enqueue the terminal ``_TTS_EOF`` sentinel when inbound streams close.
+
+        Distinct from ``_TTS_FLUSH``: ordinary flushes emit ``tts_done`` in
+        order without terminating the consumer loop, whereas ``_TTS_EOF`` exits
+        only after every preceding sentence and ordinary flush has drained.
+        """
+        self.q.put_nowait(_TTS_EOF)
 
     async def _put_speakable(self, sentence: str, *, epoch: int | None = None) -> None:
         """Queue a sentence for synthesis, dropping markup-only fragments.
@@ -397,14 +414,22 @@ class _TTSChannel:
         multi = sess.engine.multi_utterance
         sr_header_sent = False
         exit_flush_epoch: int | None = None
+        single_shot_done_sent = False
         while not state.client_closed:
-            if state.asr_session_closed and state.tts_flush and self.q.empty():
-                exit_flush_epoch = state.tts_epoch
-                break
             try:
                 queued_item = await asyncio.wait_for(self.q.get(), timeout=0.2)
             except asyncio.TimeoutError:
+                # Fallback for white-box tests that call state.close_input()
+                # directly without enqueueing _TTS_EOF: only exit when the
+                # queue has genuinely drained empty.
+                if state.asr_session_closed and state.tts_flush and self.q.empty():
+                    exit_flush_epoch = state.tts_epoch
+                    break
                 continue
+
+            if queued_item is _TTS_EOF:
+                exit_flush_epoch = state.tts_epoch
+                break
 
             if isinstance(queued_item, tuple) and len(queued_item) == 2:
                 item_epoch, sentence = queued_item
@@ -415,20 +440,16 @@ class _TTSChannel:
                 continue
 
             if sentence is _TTS_FLUSH:
-                if multi and not state.asr_session_closed:
-                    if self.q.empty():
-                        state.tts_flush = False
-                    if not state.client_closed:
-                        await sess._send_event(
-                            {
-                                "type": SERVER_TTS_DONE,
-                                "session_complete": False,
-                            },
-                            tts_epoch=item_epoch,
-                        )
-                    continue
-                exit_flush_epoch = item_epoch
-                break
+                if self.q.empty() and not state.asr_session_closed:
+                    state.tts_flush = False
+                if not state.client_closed:
+                    payload = {"type": SERVER_TTS_DONE}
+                    if multi:
+                        payload["session_complete"] = False
+                    sent = await sess._send_event(payload, tts_epoch=item_epoch)
+                    if sent and not multi:
+                        single_shot_done_sent = True
+                continue
 
             audio_queue: asyncio.Queue = asyncio.Queue()
             stop_event = threading.Event()
@@ -572,8 +593,22 @@ class _TTSChannel:
                     except Exception:
                         logger.exception("voxedge send_error after tts deadline failed")
             except asyncio.CancelledError:
-                # Barge-in: stop synth + drain residual chunks (app/main.py:3410-3420).
+                # Distinguish child-task cancel (barge-in via interrupt_synth)
+                # from cancellation of this consumer task itself: never swallow
+                # parent cancellation or Session teardown will hang.
+                cur = asyncio.current_task()
+                cancelling = getattr(cur, "cancelling", None)
+                parent_cancelled = (
+                    (cancelling() > 0 if callable(cancelling) else False)
+                    or not task.cancelled()
+                )
                 stop_event.set()
+                if not task.done():
+                    task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
                 try:
                     while True:
                         item = audio_queue.get_nowait()
@@ -581,13 +616,21 @@ class _TTSChannel:
                             break
                 except asyncio.QueueEmpty:
                     pass
+                if parent_cancelled:
+                    raise
             finally:
                 state.current_tts_task = None
                 state.current_tts_stop = None
 
         # Session-final tts_done (app/main.py:3424-3432).
         if not state.client_closed:
-            payload = {"type": SERVER_TTS_DONE}
             if multi:
-                payload["session_complete"] = True
-            await sess._send_event(payload, tts_epoch=exit_flush_epoch)
+                await sess._send_event(
+                    {"type": SERVER_TTS_DONE, "session_complete": True},
+                    tts_epoch=exit_flush_epoch,
+                )
+            elif not single_shot_done_sent:
+                await sess._send_event(
+                    {"type": SERVER_TTS_DONE},
+                    tts_epoch=exit_flush_epoch,
+                )

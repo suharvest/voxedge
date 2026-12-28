@@ -63,7 +63,7 @@ from voxedge.engine.audio_dispatcher import _AudioDispatcher
 from voxedge.engine.client_events import _ClientEvents
 from voxedge.engine.coordinator import BackendCoordinator
 from voxedge.engine.session_state import SessionState
-from voxedge.engine.tts_buffer import LowLatencyTTSBuffer
+from voxedge.engine.tts_buffer import LowLatencyTTSBuffer, _has_speakable_text
 from voxedge.engine.tts_sequencer import _TTSChannel
 from voxedge.transport.base import Transport
 
@@ -144,7 +144,7 @@ class _SentenceBuffer:
     def flush(self):
         leftover = self._buf.strip()
         self._buf = ""
-        if leftover:
+        if leftover and _has_speakable_text(leftover):
             yield leftover
 
     def reset(self) -> None:
@@ -162,13 +162,17 @@ class _SentenceBuffer:
                 if len(self._buf) >= self._max:
                     out = self._buf.strip()
                     self._buf = ""
-                    return out or None
+                    return out if out and _has_speakable_text(out) else None
                 return None
             end = m.end()
             prefix = self._buf[:end]
-            if len(prefix.strip()) >= self._min:
+            stripped = prefix.strip()
+            if len(stripped) >= self._min:
                 self._buf = self._buf[end:]
-                return prefix.strip()
+                if _has_speakable_text(stripped):
+                    return stripped
+                pos = 0
+                continue
             pos = end
 
 
@@ -648,15 +652,20 @@ class Session:
                 if self.state.current_llm_task is task:
                     self.state.current_llm_task = None
             return
+        turn_epoch = self.state.tts_epoch
         messages = [{"role": "user", "content": text}]
         try:
             async for ev in self._llm_be.stream_events(messages):
+                if self.state.tts_epoch != turn_epoch:
+                    return
                 if ev.kind == "text" and ev.text:
-                    await self._tts.enqueue_text(ev.text)
+                    await self._tts.enqueue_text(ev.text, epoch=turn_epoch)
                 # tool_call_delta is only reachable via the tool_registry path
                 # above; with no registry the engine never sends a tools schema
                 # so the backend never emits tool calls.
-            await self._tts.flush_and_signal()
+            if self.state.tts_epoch != turn_epoch:
+                return
+            await self._tts.flush_and_signal(epoch=turn_epoch)
         except Exception:
             logger.exception("voxedge LLM stream failed")
 
@@ -711,6 +720,12 @@ class Session:
             # the terminal TTS flush sentinel.
             await asyncio.gather(*recv_tasks, return_exceptions=True)
             self.state.asr_session_closed = True
+            # If an ASR utterance is still active when the client closes input
+            # without a prior VAD speech_end or asr_eos, stamp a close endpoint
+            # so _asr.run() finalizes immediately instead of waiting for the
+            # per-turn wall-clock timeout.
+            if self.state.asr_active and not self.state.endpoint_pending:
+                self.state.stamp_endpoint("input_end")
             # Don't orphan in-flight remote tool futures on disconnect: clear
             # them (same barge-in cancel mechanism, conversation.py:528-535 /
             # tool_registry.py:404-416) so any awaiting _dispatch_remote
@@ -810,6 +825,71 @@ class Session:
                 await self.transport.close()
             except Exception:
                 pass
+
+
+_TTS_BUFFER_INT_KEYS = frozenset({
+    "min_chars",
+    "target_chars",
+    "max_chars",
+    "first_min_chars",
+    "first_target_chars",
+    "first_max_chars",
+})
+_TTS_BUFFER_ALLOWED_KEYS = _TTS_BUFFER_INT_KEYS | frozenset({"first_clause_enabled"})
+
+
+def _validate_tts_buffer_options(
+    options: Optional[dict[str, Any]],
+) -> dict[str, Any]:
+    """Validate constructor-injected ``tts_buffer_options`` strictly."""
+    if options is None:
+        return {}
+    if not isinstance(options, dict):
+        raise ValueError(
+            f"tts_buffer_options must be a dict, got {type(options).__name__}"
+        )
+    unknown = sorted(set(options.keys()) - _TTS_BUFFER_ALLOWED_KEYS)
+    if unknown:
+        raise ValueError(f"Unknown tts_buffer_options key(s): {unknown}")
+
+    validated: dict[str, Any] = {}
+    for key, value in options.items():
+        if value is None:
+            continue
+        if key == "first_clause_enabled":
+            if not isinstance(value, bool):
+                raise ValueError(
+                    f"tts_buffer_options['first_clause_enabled'] must be bool, "
+                    f"got {type(value).__name__}"
+                )
+            validated[key] = value
+        else:
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(
+                    f"tts_buffer_options[{key!r}] must be a positive int, got {value!r}"
+                )
+            validated[key] = value
+
+    for min_k, target_k, max_k in (
+        ("min_chars", "target_chars", "max_chars"),
+        ("first_min_chars", "first_target_chars", "first_max_chars"),
+    ):
+        v_min = validated.get(min_k)
+        v_target = validated.get(target_k)
+        v_max = validated.get(max_k)
+        if v_min is not None and v_target is not None and v_min > v_target:
+            raise ValueError(
+                f"Invalid tts_buffer_options: {min_k}={v_min} > {target_k}={v_target}"
+            )
+        if v_target is not None and v_max is not None and v_target > v_max:
+            raise ValueError(
+                f"Invalid tts_buffer_options: {target_k}={v_target} > {max_k}={v_max}"
+            )
+        if v_min is not None and v_max is not None and v_min > v_max:
+            raise ValueError(
+                f"Invalid tts_buffer_options: {min_k}={v_min} > {max_k}={v_max}"
+            )
+    return validated
 
 
 class ConversationEngine:
@@ -919,7 +999,9 @@ class ConversationEngine:
         self.tts_voice = tts_voice
         self.tts_speed = tts_speed
         self.low_latency_tts = low_latency_tts
-        self.tts_buffer_options: dict[str, Any] = dict(tts_buffer_options or {})
+        self.tts_buffer_options: dict[str, Any] = _validate_tts_buffer_options(
+            tts_buffer_options
+        )
         self.auto_create_response = bool(auto_create_response)
         self.coordinator = coordinator
 

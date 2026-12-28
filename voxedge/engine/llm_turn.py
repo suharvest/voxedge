@@ -31,17 +31,20 @@ class _TTSAdapter:
     as the pre-extraction pump did. ``flush`` calls ``flush_and_signal``.
     """
 
-    def __init__(self, sess: "Session"):
+    def __init__(self, sess: "Session", *, turn_epoch: Optional[int] = None):
         self._sess = sess
+        self._turn_epoch = (
+            sess.state.tts_epoch if turn_epoch is None else turn_epoch
+        )
 
     async def text(self, s: str) -> None:
-        await self._sess._tts.enqueue_text(s)
+        await self._sess._tts.enqueue_text(s, epoch=self._turn_epoch)
 
     async def preamble(self, s: str) -> None:
-        await self._sess._tts.enqueue_text(s)
+        await self._sess._tts.enqueue_text(s, epoch=self._turn_epoch)
 
     async def flush(self) -> None:
-        await self._sess._tts.flush_and_signal()
+        await self._sess._tts.flush_and_signal(epoch=self._turn_epoch)
 
 
 class _LocalMessageSink:
@@ -129,12 +132,15 @@ class _LLMTurn:
             # ``registry.resolve_remote`` from the transport receive side.
             remote_send=sess.transport.send_event,
         )
+        turn_epoch = sess.state.tts_epoch
         await run_turn(
             llm=sess._llm_be,
             registry=registry,
             msg_sink=_LocalMessageSink(messages),
-            text_sink=_TTSAdapter(sess),
-            should_abort=lambda: sess.state.llm_barged,
+            text_sink=_TTSAdapter(sess, turn_epoch=turn_epoch),
+            should_abort=lambda: (
+                sess.state.llm_barged or sess.state.tts_epoch != turn_epoch
+            ),
             ctx=ctx,
             llm_params=sess.engine.llm_params,
             max_rounds=sess.engine.max_tool_rounds,

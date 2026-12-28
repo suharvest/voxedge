@@ -158,6 +158,51 @@ def test_sentence_buffer_reset_and_is_empty():
     assert list(sb.flush()) == []
 
 
+def test_sentence_buffer_flush_filters_punctuation_only_tail():
+    """Minor 2: _SentenceBuffer.flush() drops punctuation-only remainders."""
+    for punct in ("。", "   ...   ", "，，！？；"):
+        sb = _SentenceBuffer()
+        assert list(sb.add(punct)) == []
+        assert list(sb.flush()) == []
+        assert sb.is_empty()
+
+    sb_real = _SentenceBuffer()
+    assert list(sb_real.add("好")) == []
+    assert list(sb_real.flush()) == ["好"]
+
+
+@pytest.mark.parametrize(
+    "bad_opts",
+    [
+        "not-a-dict",
+        {"unknown_key": 10},
+        {"first_clause_enabled": "yes"},
+        {"first_clause_enabled": 1},
+        {"min_chars": 0},
+        {"min_chars": -5},
+        {"min_chars": True},
+        {"min_chars": 3.5},
+        {"target_chars": "10"},
+        {"max_chars": 0},
+        {"first_min_chars": -1},
+        {"min_chars": 20, "target_chars": 10},
+        {"target_chars": 30, "max_chars": 20},
+        {"min_chars": 30, "max_chars": 20},
+        {"first_min_chars": 15, "first_target_chars": 10},
+        {"first_target_chars": 25, "first_max_chars": 20},
+        {"first_min_chars": 25, "first_max_chars": 20},
+    ],
+)
+def test_tts_buffer_options_strict_validation_rejects_invalid_keys_and_values(bad_opts):
+    """Minor 1: invalid tts_buffer_options raise ValueError at engine construction."""
+    with pytest.raises(ValueError):
+        ConversationEngine(
+            backends={"tts": MockTTS()},
+            low_latency_tts=True,
+            tts_buffer_options=bad_opts,
+        )
+
+
 # ═══════════════════════════════════════════════════════════════════════
 # 2. ConversationEngine tts_buffer_options passthrough
 # ═══════════════════════════════════════════════════════════════════════
@@ -616,3 +661,146 @@ def test_rk_asr_adapter_forwards_qwen3_capabilities_and_protects_unload():
     assert minimal_adapter.allow_frontend_eou_finalize is False
     assert minimal_adapter.frontend_eou_min_audio_s == 0.0
     minimal_adapter.abort_partial_decode()  # safe no-op
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 6. Codex blind-review regression tests (Majors 1–4)
+# ═══════════════════════════════════════════════════════════════════════
+
+
+@run_async
+async def test_ordinary_flush_does_not_exit_before_eof_and_preserves_second_sentence():
+    """Major 1: `句1 -> flush -> 句2 -> flush -> end_input()` must emit BOTH
+    sentences and BOTH turn tts_done events before _TTS_EOF terminates the loop."""
+    for multi in (True, False):
+        tts = _RecordingTTS()
+        engine = ConversationEngine(
+            backends={"tts": tts},
+            multi_utterance=multi,
+            tts_language="zh",
+        )
+        transport = InProcessTransport()
+        await transport.feed_event({"type": "text", "text": "第一句话。"})
+        await transport.feed_event({"type": "tts_flush"})
+        await transport.feed_event({"type": "text", "text": "第二句话。"})
+        await transport.feed_event({"type": "tts_flush"})
+        transport.end_input()
+
+        await asyncio.wait_for(engine.run(transport), timeout=5.0)
+        events = transport.drain_events_nowait()
+
+        started = [e["sentence"] for e in events if e.get("type") == "tts_started"]
+        assert started == ["第一句话。", "第二句话。"], (multi, started)
+        assert tts.spoken == ["第一句话。", "第二句话。"], (multi, tts.spoken)
+        dones = [e for e in events if e.get("type") == "tts_done"]
+        if multi:
+            per_turn = [e for e in dones if e.get("session_complete") is False]
+            final = [e for e in dones if e.get("session_complete") is True]
+            assert len(per_turn) == 2, dones
+            assert len(final) == 1, dones
+        else:
+            assert len(dones) == 2, dones
+
+
+@run_async
+async def test_tts_channel_run_propagates_parent_task_cancellation():
+    """Major 2: cancelling the _TTSChannel.run() parent task while a sentence
+    is actively synthesizing must propagate CancelledError immediately instead
+    of swallowing it and hanging."""
+    tts = _RecordingTTS(block_on="慢句子")
+    engine = ConversationEngine(backends={"tts": tts}, multi_utterance=True)
+    transport = InProcessTransport()
+    session = Session(engine, transport)
+
+    run_task = asyncio.create_task(session._tts.run())
+    await session._tts.enqueue_text("慢句子。")
+    assert await asyncio.to_thread(tts.in_synth.wait, 2.0)
+
+    run_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(run_task, timeout=2.0)
+    assert session.state.current_tts_task is None
+    assert session.state.current_tts_stop is None
+
+
+@run_async
+async def test_plain_llm_producer_binds_turn_epoch_and_drops_post_abort_tokens():
+    """Major 3: no-tool LLM producer snapshots turn_epoch at turn start; if an
+    abort advances state.tts_epoch mid-stream, later LLM tokens and its final
+    flush are dropped and never pollute the TTS buffer or queue."""
+    from voxedge.backends.base import LLMBackend, LLMEvent
+
+    yielded_first = asyncio.Event()
+    release_second = asyncio.Event()
+
+    class _StreamingLLM(LLMBackend):
+        @property
+        def name(self) -> str:
+            return "streaming-llm"
+
+        async def stream(self, messages, **kw):  # pragma: no cover
+            if False:
+                yield ""
+
+        async def stream_events(self, messages, **kw):
+            yield LLMEvent(kind="text", text="前半句")
+            yielded_first.set()
+            await release_second.wait()
+            yield LLMEvent(kind="text", text="，不应该出现的后半句。")
+            yield LLMEvent(kind="finish", finish_reason="stop")
+
+    tts = _RecordingTTS()
+    engine = ConversationEngine(
+        backends={"llm": _StreamingLLM(), "tts": tts},
+        multi_utterance=True,
+        tts_language="zh",
+        low_latency_tts=True,
+    )
+    transport = InProcessTransport()
+    session = Session(engine, transport)
+
+    resp_task = asyncio.create_task(session._run_response("你好"))
+    await asyncio.wait_for(yielded_first.wait(), timeout=2.0)
+
+    # Barge-in / abort mid-stream
+    await session._bargein_tts()
+    epoch_after_abort = session.state.tts_epoch
+
+    # Now let the old LLM continue emitting and finish
+    release_second.set()
+    await asyncio.wait_for(resp_task, timeout=2.0)
+
+    # Old producer must have dropped all post-abort tokens and its flush!
+    assert session.state.tts_epoch == epoch_after_abort
+    assert session._tts.q.empty(), "post-abort LLM tokens/flush leaked into tts.q"
+    assert session._tts.buffer is not None and session._tts.buffer.is_empty()
+    assert tts.spoken == []
+
+
+@run_async
+async def test_close_with_active_asr_stamps_endpoint_and_emits_final_without_timeout():
+    """Major 4: when input closes while an ASR utterance is still active
+    (without VAD speech_end or client asr_eos), Session.run() stamps a close
+    endpoint so ASR finalizes immediately and emits asr_final without hitting
+    the 45s per-turn timeout."""
+    engine = ConversationEngine(
+        backends={
+            "asr": MockASR(transcript="关闭前说完的话", language="Chinese"),
+            "tts": MockTTS(),
+        },
+        multi_utterance=True,
+        timeouts={"asr_turn": 45.0},
+    )
+    transport = InProcessTransport()
+    pcm = (np.ones(512, dtype=np.int16) * 4000).tobytes()
+    await transport.feed_audio(pcm)
+    # Close immediately while ASR is active (no asr_eos, no VAD speech_end)
+    transport.end_input()
+
+    await asyncio.wait_for(engine.run(transport), timeout=3.0)
+    events = transport.drain_events_nowait()
+
+    finals = [e for e in events if e.get("type") == "asr_final"]
+    assert finals, f"expected asr_final on close, got {events}"
+    assert any(e.get("text") == "关闭前说完的话" for e in finals), finals
+    assert not any(e.get("type") == "error" for e in events), events
