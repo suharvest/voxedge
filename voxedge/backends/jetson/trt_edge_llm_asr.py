@@ -47,6 +47,7 @@ import time
 import uuid
 import wave
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
@@ -100,6 +101,7 @@ logger = logging.getLogger(__name__)
 #   EDGE_LLM_ASR_OFFLINE_SEGMENT        → offline_segment_enabled (True)
 #   EDGE_LLM_ASR_OFFLINE_SEGMENT_SEC    → offline_segment_threshold_s (6.0)
 #   EDGE_LLM_ASR_OFFLINE_MIN_SEGMENT_SEC → offline_segment_min_s (0.4)
+#   EDGE_LLM_ASR_MIN_SINGLE_SEGMENT_SEC  → min_single_segment_s (0.15)
 #   EDGE_LLM_ASR_WORKER_WARMUP/SKIP_ASR_WARMUP → worker_warmup (True)
 #   EDGE_LLM_ASR_PREWARM_MAX            → prewarm_max (6)
 #   EDGE_LLM_ASR_CUDA_GRAPH             → worker_cuda_graph ("0")
@@ -179,6 +181,11 @@ class TRTEdgeLLMASRConfig:
     offline_segment_enabled: bool = True
     offline_segment_threshold_s: float = 6.0
     offline_segment_min_s: float = 0.4
+    # Single-segment duration floor (seconds) for accumulating streams.
+    # Multi-segment utterances keep ``offline_segment_min_s`` (0.4s default) so
+    # trailing noise fragments are dropped, while short single-utterance
+    # commands (e.g. 0.2-0.35s) are preserved.
+    min_single_segment_s: float = 0.15
     # Empty/clipped-final offline rescue: a streaming final with this many
     # whitespace-separated tokens OR fewer (and ≥ offline_segment_min_s of
     # buffered audio) is re-transcribed offline. 1 catches the single-token
@@ -202,6 +209,50 @@ class TRTEdgeLLMASRConfig:
     def __post_init__(self) -> None:
         self.max_slots = max(1, int(self.max_slots))
         self.stream_mode = (self.stream_mode or "accumulate").strip().lower()
+        if (
+            isinstance(self.min_single_segment_s, bool)
+            or not math.isfinite(float(self.min_single_segment_s))
+            or float(self.min_single_segment_s) < 0.0
+        ):
+            raise ValueError(
+                f"min_single_segment_s must be a non-negative finite float, "
+                f"got {self.min_single_segment_s!r}"
+            )
+        self.min_single_segment_s = float(self.min_single_segment_s)
+
+
+def _normalize_context(context: Optional[str]) -> Optional[str]:
+    """Normalize optional ASR context bias text; None or whitespace -> None."""
+    if context is None:
+        return None
+    if not isinstance(context, str):
+        context = str(context)
+    cleaned = context.strip()
+    return cleaned or None
+
+
+def _parse_min_single_segment_s(value: object) -> Optional[float]:
+    """Validate an optional per-stream single-segment duration floor (seconds)."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        logger.warning(
+            "Ignoring invalid stream_options['min_single_segment_s']=%r", value
+        )
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        logger.warning(
+            "Ignoring invalid stream_options['min_single_segment_s']=%r", value
+        )
+        return None
+    if not math.isfinite(parsed) or parsed < 0.0:
+        logger.warning(
+            "Ignoring invalid stream_options['min_single_segment_s']=%r", value
+        )
+        return None
+    return parsed
 
 
 class WorkerProtocolError(RuntimeError):
@@ -1600,20 +1651,34 @@ class TRTEdgeLLMASRBackend(ASRBackend):
         return canonical
 
     def _transcribe_worker(
-        self, mel_path: str, elapsed_mel_s: float, language: str = "auto"
+        self,
+        mel_path: str,
+        elapsed_mel_s: float,
+        language: str = "auto",
+        context: Optional[str] = None,
     ) -> TranscriptionResult:
         req_id = uuid.uuid4().hex
         canonical_language = self._canonical_worker_language(language)
+        norm_context = _normalize_context(context)
+        messages: list[dict] = []
+        if norm_context is not None:
+            messages.append({"role": "system", "content": norm_context})
+        messages.append(
+            {
+                "role": "user",
+                "content": [{"type": "audio", "audio": mel_path}],
+            }
+        )
+        if canonical_language is not None:
+            messages.append({
+                "role": "assistant",
+                "content": f"language {canonical_language}<asr_text>",
+            })
         input_data = {
             "id": req_id,
             "requests": [
                 {
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": [{"type": "audio", "audio": mel_path}],
-                        }
-                    ],
+                    "messages": messages,
                 }
             ],
             "batch_size": 1,
@@ -1624,11 +1689,6 @@ class TRTEdgeLLMASRBackend(ASRBackend):
             "apply_chat_template": True,
             "add_generation_prompt": canonical_language is None,
         }
-        if canonical_language is not None:
-            input_data["requests"][0]["messages"].append({
-                "role": "assistant",
-                "content": f"language {canonical_language}<asr_text>",
-            })
         with self._worker_lock:
             self._ensure_worker()
             worker = self._worker
@@ -1787,6 +1847,7 @@ class TRTEdgeLLMASRBackend(ASRBackend):
         self,
         audio_bytes: bytes,
         language: str = "auto",
+        context: Optional[str] = None,
     ) -> TranscriptionResult:
         """Transcribe audio via the resident C++ worker (or one-shot binary)."""
         if not self._ready:
@@ -1796,6 +1857,7 @@ class TRTEdgeLLMASRBackend(ASRBackend):
         # silent short audio), so silence handling cannot weaken the worker
         # language contract.
         self._canonical_worker_language(language)
+        norm_context = _normalize_context(context)
 
         if self._config.offline_segment_enabled:
             try:
@@ -1806,6 +1868,10 @@ class TRTEdgeLLMASRBackend(ASRBackend):
                 sample_rate = 16000
                 duration_s = 0.0
             if audio is not None and duration_s > self._config.offline_segment_threshold_s:
+                if norm_context is not None:
+                    return self._transcribe_segmented_offline(
+                        audio, sample_rate, language, context=norm_context
+                    )
                 return self._transcribe_segmented_offline(audio, sample_rate, language)
             if audio is not None and self._is_effectively_silent_segment(audio, sample_rate):
                 return TranscriptionResult(
@@ -1826,17 +1892,25 @@ class TRTEdgeLLMASRBackend(ASRBackend):
             audio_path, elapsed_prep_s = self._prepare_worker_audio(audio_bytes, tmpdir)
 
             if self._use_worker():
+                if norm_context is not None:
+                    return self._transcribe_worker(
+                        audio_path, elapsed_prep_s, language, context=norm_context
+                    )
                 return self._transcribe_worker(audio_path, elapsed_prep_s, language)
 
+            messages: list[dict] = []
+            if norm_context is not None:
+                messages.append({"role": "system", "content": norm_context})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": [{"type": "audio", "audio": audio_path}],
+                }
+            )
             input_data = {
                 "requests": [
                     {
-                        "messages": [
-                            {
-                                "role": "user",
-                                "content": [{"type": "audio", "audio": audio_path}],
-                            }
-                        ],
+                        "messages": messages,
                     }
                 ],
                 "batch_size": 1,
@@ -1897,8 +1971,11 @@ class TRTEdgeLLMASRBackend(ASRBackend):
         audio: np.ndarray,
         sample_rate: int,
         language: str,
+        *,
+        context: Optional[str] = None,
     ) -> TranscriptionResult:
         """Split long offline WAV uploads before sending them to the worker."""
+        norm_context = _normalize_context(context)
         if sample_rate != 16000:
             ratio = 16000 / sample_rate
             new_len = max(1, int(round(len(audio) * ratio)))
@@ -1938,7 +2015,12 @@ class TRTEdgeLLMASRBackend(ASRBackend):
                 continue
             wav_bytes = _float_audio_to_wav_bytes(seg, sample_rate)
             try:
-                result = self.transcribe(wav_bytes, language=language)
+                if norm_context is not None:
+                    result = self.transcribe(
+                        wav_bytes, language=language, context=norm_context
+                    )
+                else:
+                    result = self.transcribe(wav_bytes, language=language)
             except Exception as exc:
                 failed_segments += 1
                 logger.warning(
@@ -1999,13 +2081,43 @@ class TRTEdgeLLMASRBackend(ASRBackend):
             },
         )
 
-    def create_stream(self, language: str = "auto") -> ASRStream:
-        """Accumulate stream audio and run the resident worker on finalize."""
+    def create_stream(
+        self,
+        language: str = "auto",
+        stream_options: Optional[Mapping[str, object]] = None,
+    ) -> ASRStream:
+        """Create a streaming ASR session (worker or accumulate mode).
+
+        Optional ``stream_options`` keys consumed by this backend:
+          * ``context`` (``str``): per-session prompt/hotword bias text.
+          * ``min_single_segment_s`` (``float``): single-segment duration floor
+            override (seconds) for accumulate mode.
+        Unknown keys (e.g. backend-specific VAD options) are ignored.
+        """
         if not self._ready:
             raise RuntimeError("ASR backend not preloaded")
+        context: Optional[str] = None
+        min_single_segment_s: Optional[float] = None
+        if stream_options is not None:
+            if not isinstance(stream_options, Mapping):
+                raise TypeError(
+                    f"stream_options must be a mapping or None, "
+                    f"got {type(stream_options).__name__}"
+                )
+            context = _normalize_context(stream_options.get("context"))
+            min_single_segment_s = _parse_min_single_segment_s(
+                stream_options.get("min_single_segment_s")
+            )
         if self._use_streaming_worker():
-            return _TRTEdgeLLMStreamingASRStream(self, language=language)
-        return _TRTEdgeLLMAccumulatingASRStream(self, language=language)
+            return _TRTEdgeLLMStreamingASRStream(
+                self, language=language, context=context
+            )
+        return _TRTEdgeLLMAccumulatingASRStream(
+            self,
+            language=language,
+            context=context,
+            min_single_segment_s=min_single_segment_s,
+        )
 
 
 def _float_audio_to_wav_bytes(audio: np.ndarray, sample_rate: int) -> bytes:
@@ -2110,9 +2222,19 @@ class _TRTEdgeLLMAccumulatingASRStream(ASRStream):
     #: 只持有 Python 侧的 _chunks 列表，没有 worker 会话/槽位（不发 begin），
     #: 随对象回收即可。
     OWNS_RESOURCES = False
-    def __init__(self, backend: TRTEdgeLLMASRBackend, language: str = "auto"):
+
+    def __init__(
+        self,
+        backend: TRTEdgeLLMASRBackend,
+        language: str = "auto",
+        *,
+        context: Optional[str] = None,
+        min_single_segment_s: Optional[float] = None,
+    ):
         self._backend = backend
         self._language = language
+        self._context = _normalize_context(context)
+        self._min_single_segment_s = _parse_min_single_segment_s(min_single_segment_s)
         self._chunks: list[np.ndarray] = []
         self._cancelled = False
         self._final_text_cache = ""
@@ -2156,15 +2278,27 @@ class _TRTEdgeLLMAccumulatingASRStream(ASRStream):
         except Exception:
             segments = [audio]
 
-        MIN_SEG_S = 0.4
+        single_min_s = (
+            self._min_single_segment_s
+            if getattr(self, "_min_single_segment_s", None) is not None
+            else float(getattr(self._backend._config, "min_single_segment_s", 0.15))
+        )
+        multi_min_s = float(getattr(self._backend._config, "offline_segment_min_s", 0.4))
+        min_seg_s = single_min_s if len(segments) == 1 else multi_min_s
+        context = getattr(self, "_context", None)
         texts: list[str] = []
         detected_language: Optional[str] = None
         for seg in segments:
-            if len(seg) / 16000 < MIN_SEG_S:
+            if len(seg) / 16000 < min_seg_s:
                 continue
             wav_bytes = _float_audio_to_wav_bytes(seg, 16000)
             try:
-                result = self._backend.transcribe(wav_bytes, language=self._language)
+                if context is not None:
+                    result = self._backend.transcribe(
+                        wav_bytes, language=self._language, context=context
+                    )
+                else:
+                    result = self._backend.transcribe(wav_bytes, language=self._language)
             except Exception as e:
                 logging.getLogger(__name__).warning(
                     "TRT-EdgeLLM ASR segment failed (%.1fs): %s",
@@ -2204,9 +2338,16 @@ class _TRTEdgeLLMStreamingASRStream(ASRStream):
     #: close() 必须向 worker 发 end 归还槽位（max_slots=1，漏一个 ASR 就死）。
     OWNS_RESOURCES = True
 
-    def __init__(self, backend: TRTEdgeLLMASRBackend, language: str = "auto"):
+    def __init__(
+        self,
+        backend: TRTEdgeLLMASRBackend,
+        language: str = "auto",
+        *,
+        context: Optional[str] = None,
+    ):
         self._backend = backend
         self._language = language
+        self._context = _normalize_context(context)
         self._session_id = uuid.uuid4().hex
         self._sample_rate = 16000
         self._hop_samples = max(
@@ -2517,7 +2658,7 @@ class _TRTEdgeLLMStreamingASRStream(ASRStream):
             "chunk_size_sec": float(self._backend._config.stream_chunk_sec),
             "unfixed_chunk_num": int(self._backend._config.stream_unfixed_chunks),
             "unfixed_token_num": int(self._backend._config.stream_unfixed_tokens),
-            "context": "",
+            "context": getattr(self, "_context", None) or "",
         }
         if self._language and self._language != "auto":
             ev["force_language"] = self._language
@@ -2747,7 +2888,13 @@ class _TRTEdgeLLMStreamingASRStream(ASRStream):
         if (not stripped or short_trigger) and enough_audio:
             try:
                 wav_bytes = _float_audio_to_wav_bytes(self._audio_accum, self._sample_rate)
-                result = self._backend.transcribe(wav_bytes, language=self._language)
+                context = getattr(self, "_context", None)
+                if context is not None:
+                    result = self._backend.transcribe(
+                        wav_bytes, language=self._language, context=context
+                    )
+                else:
+                    result = self._backend.transcribe(wav_bytes, language=self._language)
                 offline = (result.text or "").strip()
                 # For empty finals: accept any non-empty offline text. For a
                 # short non-empty final: only replace when offline is strictly
@@ -3076,6 +3223,12 @@ def build_config_from_env(env: "dict | None" = None) -> TRTEdgeLLMASRConfig:
         ),
         offline_segment_min_s=float(
             env.get("EDGE_LLM_ASR_OFFLINE_MIN_SEGMENT_SEC", "0.4")
+        ),
+        min_single_segment_s=float(
+            env.get(
+                "EDGE_LLM_ASR_MIN_SINGLE_SEGMENT_SEC",
+                str(manifest.get("min_single_segment_s", 0.15)),
+            )
         ),
         # --- worker warmup ---
         worker_warmup=worker_warmup,
