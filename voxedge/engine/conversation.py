@@ -147,6 +147,13 @@ class _SentenceBuffer:
         if leftover:
             yield leftover
 
+    def reset(self) -> None:
+        """Discard buffered partial text (e.g. on barge-in abort)."""
+        self._buf = ""
+
+    def is_empty(self) -> bool:
+        return not self._buf.strip()
+
     def _extract(self) -> Optional[str]:
         pos = 0
         while True:
@@ -250,6 +257,7 @@ class Session:
         # transitions are a 1:1 port — no behaviour change. See
         # voxedge/engine/session_state.py.
         self.state = SessionState()
+        self._send_lock = asyncio.Lock()
         self._work_tasks: list[asyncio.Task] = []
         # Server-loop LLM prefix warm-up state. The agent skips its local LLM
         # warmup in server-loop mode (the LLM runs here), so voxedge primes
@@ -268,12 +276,24 @@ class Session:
 
         Mirrors the legacy buffer selection (app/main.py:2961-2970): when
         ``low_latency_tts`` is enabled use the clause-level
-        ``LowLatencyTTSBuffer`` (lower TTFA), otherwise the conservative
-        ``_SentenceBuffer``. Defaults to ``_SentenceBuffer`` so existing
-        behavior / tests are unchanged.
+        ``LowLatencyTTSBuffer`` (lower TTFA, with optional constructor-injected
+        first-clause / steady-state sizing via ``tts_buffer_options``),
+        otherwise the conservative ``_SentenceBuffer``. Defaults to
+        ``_SentenceBuffer`` so existing behavior / tests are unchanged.
         """
         if self.engine.low_latency_tts:
-            return LowLatencyTTSBuffer(language=self.engine.tts_language)
+            opts = self.engine.tts_buffer_options
+            allowed = (
+                "min_chars",
+                "target_chars",
+                "max_chars",
+                "first_min_chars",
+                "first_target_chars",
+                "first_max_chars",
+                "first_clause_enabled",
+            )
+            kwargs = {k: opts[k] for k in allowed if k in opts and opts[k] is not None}
+            return LowLatencyTTSBuffer(language=self.engine.tts_language, **kwargs)
         return _SentenceBuffer()
 
     def _tts_stream_kwargs(self) -> dict:
@@ -308,17 +328,40 @@ class Session:
 
     # ── transport send helpers (app/main.py:2795-2810) ─────────────────
 
-    async def _send_event(self, payload: dict) -> None:
-        try:
-            await self.transport.send_event(payload)
-        except Exception:
-            self.state.client_closed = True
+    async def _send_event(
+        self, payload: dict, *, tts_epoch: Optional[int] = None
+    ) -> bool:
+        async with self._send_lock:
+            if tts_epoch is not None and tts_epoch != self.state.tts_epoch:
+                return False
+            try:
+                await self.transport.send_event(payload)
+                return True
+            except Exception:
+                self.state.client_closed = True
+                return False
 
-    async def _send_audio(self, data: bytes) -> None:
-        try:
-            await self.transport.send_audio(data)
-        except Exception:
-            self.state.client_closed = True
+    async def _send_audio(
+        self, data: bytes, *, tts_epoch: Optional[int] = None
+    ) -> bool:
+        async with self._send_lock:
+            if tts_epoch is not None and tts_epoch != self.state.tts_epoch:
+                return False
+            try:
+                await self.transport.send_audio(data)
+                return True
+            except Exception:
+                self.state.client_closed = True
+                return False
+
+    async def _cancel_active_v2_response(self, reason: str) -> None:
+        """Close any active Realtime V2 response under ``_send_lock`` so no
+        stale frames from the aborted epoch can follow ``response.done``."""
+        async with self._send_lock:
+            try:
+                await self.transport.cancel_active_response(reason)
+            except Exception:
+                self.state.client_closed = True
 
     async def _send_error(self, msg: str) -> None:
         await self._send_event({"type": SERVER_ERROR, "error": msg})
@@ -450,7 +493,10 @@ class Session:
                 "turn pays cold-start; will retry on next advertise)", exc_info=True,
             )
 
-    async def _bargein_tts(self) -> None:
+    async def _bargein_tts_vad(self) -> None:
+        await self._bargein_tts(cancel_reason="turn_detected")
+
+    async def _bargein_tts(self, *, cancel_reason: str = "client_cancelled") -> None:
         """Stop everything the current turn is producing and discard any
         queued/buffered audio, so a barge-in leaves nothing stale to play
         (app/main.py:2856-2861, 2966-2972).
@@ -461,7 +507,8 @@ class Session:
         barge-in paths — VAD SPEECH_START and CLIENT_ABORT — so cleanup is
         identical.
         """
-        # 1. Stop the in-flight TTS synth.
+        # 1. Stop the in-flight TTS synth and bump tts_epoch immediately so
+        # in-flight frames drop atomically inside _send_lock.
         self._tts.interrupt_synth()
         # 2. #2: stop the in-flight LLM/tool turn. Set the cooperative flag
         # (the turn polls it at each checkpoint), then unblock any in-flight
@@ -484,9 +531,12 @@ class Session:
         if llm is not None and not llm.done():
             with contextlib.suppress(asyncio.TimeoutError, asyncio.CancelledError):
                 await asyncio.wait_for(asyncio.shield(llm), timeout=2.0)
-        # 3. #5: discard queued sentences + the half-accumulated buffer. The
-        # producers are stopped (steps 1-2), so this can't race an enqueue.
+        # 3. #5: discard queued sentences/flushes + reset/rebuild the buffer.
+        # Producers are stopped (steps 1-2), so this can't race an enqueue.
         self._tts.drain_and_reset()
+        # 4. Close any active Realtime V2 response independently under
+        # _send_lock so the next turn gets a fresh response_id.
+        await self._cancel_active_v2_response(cancel_reason)
 
     async def _emit_pool_saturated(self, max_slots: Optional[int]) -> None:
         """M4: typed pool_saturated event (app/main.py:3348-3353)."""
@@ -636,8 +686,10 @@ class Session:
             asyncio.create_task(self._events.run()),
         ]
         work_tasks: list[asyncio.Task] = []
+        asr_task: Optional[asyncio.Task] = None
         if self.asr_enabled:
-            work_tasks.append(asyncio.create_task(self._asr.run()))
+            asr_task = asyncio.create_task(self._asr.run())
+            work_tasks.append(asr_task)
         if self._tts_be is not None:
             work_tasks.append(asyncio.create_task(self._tts.run()))
         self._work_tasks = work_tasks
@@ -653,26 +705,12 @@ class Session:
             # Slot-leak fix (3b-ii): on the ASR+TTS V2V path the close-out
             # MUST also terminate _tts_out_task, otherwise it spins forever in
             # `while not client_closed` and the Session.run() gather never
-            # resolves → product finally never runs → limiter slot leaks. Set:
-            #   * asr_session_closed → in-flight ASR turn finalizes (close-out)
-            #   * tts_flush          → _tts_out_task drains its queue, emits its
-            #                          final tts_done, then BREAKS — because with
-            #                          asr_session_closed=True the `multi and not
-            #                          asr_session_closed` re-arm guard at the top
-            #                          of _tts_out_task is False, so the flush
-            #                          branch falls through to `break`.
-            # Previously the flush was gated behind `if not self.asr_enabled`,
-            # so the full ASR+TTS loop never flushed and _tts_out_task hung
-            # forever — that is the leak this removes.
-            #
-            # We deliberately do NOT set client_closed here: that would
-            # short-circuit the work-task loops BEFORE they emit their terminal
-            # close-out events (asr_final{session_complete=True} / final
-            # tts_done) and abort an in-flight close-out synth. client_closed is
-            # set by the run() finally, AFTER the gather has resolved (i.e. the
-            # work tasks have drained and emitted their finals).
+            # resolves → product finally never runs → limiter slot leaks.
+            # Close ASR input first so any in-flight utterance finalizes and
+            # finishes driving _on_asr_final() → LLM → TTS before we enqueue
+            # the terminal TTS flush sentinel.
             await asyncio.gather(*recv_tasks, return_exceptions=True)
-            self.state.close_input()
+            self.state.asr_session_closed = True
             # Don't orphan in-flight remote tool futures on disconnect: clear
             # them (same barge-in cancel mechanism, conversation.py:528-535 /
             # tool_registry.py:404-416) so any awaiting _dispatch_remote
@@ -688,6 +726,18 @@ class Session:
                         )
                 except Exception:
                     logger.exception("voxedge cancel_pending_remote on close failed")
+            if asr_task is not None and not asr_task.done():
+                await asyncio.gather(asr_task, return_exceptions=True)
+            if (
+                self._manual_response_task is not None
+                and not self._manual_response_task.done()
+            ):
+                await asyncio.gather(
+                    self._manual_response_task, return_exceptions=True
+                )
+            self.state.close_input()
+            if self._tts_be is not None:
+                self._tts.signal_close_flush()
 
         end_watcher = asyncio.create_task(_watch_input_end())
 
@@ -835,6 +885,7 @@ class ConversationEngine:
         tts_voice: Optional[str] = None,
         tts_speed: Optional[float] = None,
         low_latency_tts: bool = False,
+        tts_buffer_options: Optional[dict[str, Any]] = None,
         auto_create_response: bool = True,
         coordinator: Optional[BackendCoordinator] = None,
     ):
@@ -868,6 +919,7 @@ class ConversationEngine:
         self.tts_voice = tts_voice
         self.tts_speed = tts_speed
         self.low_latency_tts = low_latency_tts
+        self.tts_buffer_options: dict[str, Any] = dict(tts_buffer_options or {})
         self.auto_create_response = bool(auto_create_response)
         self.coordinator = coordinator
 

@@ -74,7 +74,11 @@ class _AudioDispatcher:
                             "type": SERVER_VAD_EVENT,
                             "event": VAD_EVENT_SPEECH_START,
                         })
-                        await sess._bargein_tts()
+                        bargein_vad = getattr(sess, "_bargein_tts_vad", None)
+                        if callable(bargein_vad):
+                            await bargein_vad()
+                        else:
+                            await sess._bargein_tts()
                         if not await sess._asr.open_turn():
                             continue
                         # Back-fill the onset: replay the pre-speech ring into

@@ -409,8 +409,9 @@ async def test_preamble_spoken_via_tts():
     await sess._llm.run([{"role": "user", "content": "wave"}])
     queued = []
     while not sess._tts.q.empty():
-        queued.append(sess._tts.q.get_nowait())
-    assert any("好的" in s for s in queued)
+        item = sess._tts.q.get_nowait()
+        queued.append(item[1] if isinstance(item, tuple) else item)
+    assert any(isinstance(s, str) and "好的" in s for s in queued)
 
 
 # ───────────────────── regression: None = no tool path ──────────────────
