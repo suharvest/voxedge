@@ -168,12 +168,8 @@ class LowLatencyTTSBuffer:
                 f"first_clause_enabled must be bool, got {type(self.first_clause_enabled).__name__}"
             )
 
-        if self.first_clause_enabled:
-            (
-                self.first_min_chars,
-                self.first_target_chars,
-                self.first_max_chars,
-            ) = _resolve_char_triple(
+        if self.first_clause_enabled or explicit_first:
+            resolved_first = _resolve_char_triple(
                 self.first_min_chars,
                 self.first_target_chars,
                 self.first_max_chars,
@@ -182,6 +178,13 @@ class LowLatencyTTSBuffer:
                 default_max=first_defaults["first_max_chars"],
                 prefix="first_",
             )
+
+        if self.first_clause_enabled:
+            (
+                self.first_min_chars,
+                self.first_target_chars,
+                self.first_max_chars,
+            ) = resolved_first
         else:
             self.first_min_chars = self.min_chars
             self.first_target_chars = self.target_chars

@@ -302,6 +302,32 @@ _TTS_FLUSH = object()
 _TTS_EOF = object()
 
 
+async def _reap_subtask(sub_task: asyncio.Task) -> None:
+    """Cancel and reap ``sub_task`` without ever swallowing parent cancel.
+
+    ``asyncio.wait({sub_task})`` never propagates ``sub_task``'s own
+    ``CancelledError`` or exception to the caller, so any ``CancelledError``
+    raised here comes exclusively from the parent task being cancelled. On
+    parent cancel, wait for ``sub_task`` to finish unwinding, then re-raise.
+    """
+    if not sub_task.done():
+        sub_task.cancel()
+    try:
+        await asyncio.wait({sub_task})
+    except asyncio.CancelledError:
+        while not sub_task.done():
+            try:
+                await asyncio.shield(asyncio.wait({sub_task}))
+            except asyncio.CancelledError:
+                continue
+        raise
+    if not sub_task.cancelled():
+        try:
+            sub_task.result()
+        except Exception:
+            pass
+
+
 class _TTSChannel:
     """Owns the TTS sentence queue + chunk buffer and the synth consumer loop.
 
@@ -423,14 +449,38 @@ class _TTSChannel:
         exit_flush_epoch: int | None = None
         single_shot_done_sent = False
         while not state.client_closed:
+            # Use asyncio.wait instead of asyncio.wait_for: in Python 3.10,
+            # wait_for swallows parent CancelledError if q.get() finishes on
+            # the same tick (bpo-42130), which would emit a spurious tts_done
+            # after cancellation. asyncio.wait always raises parent cancel.
+            get_task = asyncio.create_task(self.q.get())
             try:
-                queued_item = await asyncio.wait_for(self.q.get(), timeout=0.2)
-            except asyncio.TimeoutError:
-                # Never exit on an empty-queue timeout: slow LLM/ASR producers
-                # may still be generating after inbound close. Only the
-                # terminal ``_TTS_EOF`` sentinel (enqueued after all producers
-                # have finished) ends the loop cleanly.
-                continue
+                done_get, _ = await asyncio.wait({get_task}, timeout=0.2)
+            except asyncio.CancelledError:
+                if not get_task.done():
+                    get_task.cancel()
+                while not get_task.done():
+                    try:
+                        await asyncio.shield(asyncio.wait({get_task}))
+                    except asyncio.CancelledError:
+                        continue
+                if not get_task.cancelled():
+                    try:
+                        get_task.result()
+                    except Exception:
+                        pass
+                raise
+            if get_task not in done_get:
+                await _reap_subtask(get_task)
+                if not get_task.cancelled() and get_task.exception() is None:
+                    queued_item = get_task.result()
+                else:
+                    # Never exit on an empty-queue timeout: slow LLM/ASR
+                    # producers may still be generating after inbound close.
+                    # Only _TTS_EOF ends the loop cleanly.
+                    continue
+            else:
+                queued_item = get_task.result()
 
             if queued_item is _TTS_EOF:
                 exit_flush_epoch = state.tts_epoch
@@ -594,11 +644,7 @@ class _TTSChannel:
                         sentence_timeout_s, sentence[:80],
                     )
                     stop_event.set()
-                    task.cancel()
-                    try:
-                        await task
-                    except (asyncio.CancelledError, Exception):
-                        pass
+                    await _reap_subtask(task)
                     if not state.client_closed:
                         try:
                             await sess._send_error(
@@ -627,15 +673,21 @@ class _TTSChannel:
                     # Propagate any unexpected exception raised by drain().
                     task.result()
             except asyncio.CancelledError:
-                # Parent consumer task itself was cancelled — always clean up
-                # child synth task and re-raise (never swallow parent cancel).
+                # Parent consumer task itself was cancelled — always reap the
+                # child synth task cleanly and re-raise (never swallow parent cancel).
                 stop_event.set()
                 if not task.done():
                     task.cancel()
-                try:
-                    await task
-                except (asyncio.CancelledError, Exception):
-                    pass
+                while not task.done():
+                    try:
+                        await asyncio.shield(asyncio.wait({task}))
+                    except asyncio.CancelledError:
+                        continue
+                if not task.cancelled():
+                    try:
+                        task.result()
+                    except Exception:
+                        pass
                 try:
                     while True:
                         item = audio_queue.get_nowait()

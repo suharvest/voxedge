@@ -309,29 +309,26 @@ async def test_abort_resets_buffer_drops_stale_dequeued_and_preserves_consecutiv
     transport = InProcessTransport()
     session = Session(engine, transport)
 
-    # Intercept asyncio.wait_for so we pause _TTSChannel.run() right after it
+    # Intercept session._tts.q.get so we pause _TTSChannel.run() right after it
     # dequeues "旧句竞态。" (BEFORE drain starts), then send abort + new turn!
     popped_stale = asyncio.Event()
     release_stale = asyncio.Event()
-    orig_wait_for = asyncio.wait_for
+    orig_q_get = session._tts.q.get
 
-    async def _pausing_wait_for(aw, timeout):
-        res = await orig_wait_for(aw, timeout)
+    async def _pausing_q_get():
+        res = await orig_q_get()
         if isinstance(res, tuple) and len(res) == 2 and res[1] == "旧句竞态。":
             popped_stale.set()
             await release_stale.wait()
         return res
 
-    import voxedge.engine.tts_sequencer as seq_mod
-
-    orig_mod_wait = seq_mod.asyncio.wait_for
-    seq_mod.asyncio.wait_for = _pausing_wait_for
+    session._tts.q.get = _pausing_q_get
     try:
         run_task = asyncio.create_task(session.run())
         await transport.feed_event({"type": "text", "text": "旧句竞态。"})
         await transport.feed_event({"type": "text", "text": "旧回复半句"})
         await transport.feed_event({"type": "tts_flush"})
-        await orig_wait_for(popped_stale.wait(), timeout=2.0)
+        await asyncio.wait_for(popped_stale.wait(), timeout=2.0)
 
         # Abort while "旧句竞态。" is already dequeued and a stale flush is queued!
         await transport.feed_event({"type": "abort"})
@@ -348,15 +345,15 @@ async def test_abort_resets_buffer_drops_stale_dequeued_and_preserves_consecutiv
         events: list[dict] = []
         done_count = 0
         while done_count < 2:
-            ev = await orig_wait_for(transport.events_out(), timeout=3.0)
+            ev = await asyncio.wait_for(transport.events_out(), timeout=3.0)
             events.append(ev)
             if ev.get("type") == "tts_done":
                 done_count += 1
 
         transport.end_input()
-        await orig_wait_for(run_task, timeout=3.0)
+        await asyncio.wait_for(run_task, timeout=3.0)
     finally:
-        seq_mod.asyncio.wait_for = orig_mod_wait
+        session._tts.q.get = orig_q_get
 
     started = [e["sentence"] for e in events if e.get("type") == "tts_started"]
     assert all("旧句竞态" not in s and "旧回复" not in s for s in started), started
@@ -1006,3 +1003,112 @@ def test_low_latency_buffer_preserves_explicit_max_chars_and_rejects_contradicti
             low_latency_tts=True,
             tts_buffer_options={"min_chars": 8, "unknown_key": 1},
         )
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 8. Final Codex sign-off regressions (same-tick cancel, timeout-reap
+#    parent cancel, explicit first_* validation when disabled)
+# ═══════════════════════════════════════════════════════════════════════
+
+
+@run_async
+async def test_parent_cancel_on_same_tick_as_flush_emits_no_tts_done_and_raises():
+    """Major 2a: cancelling _TTSChannel.run() on the exact same tick that
+    _TTS_FLUSH resolves q.get() must NOT emit tts_done and must propagate
+    CancelledError immediately (eliminating Python 3.10 wait_for bpo-42130)."""
+    from voxedge.engine.tts_sequencer import _TTS_FLUSH
+
+    engine = ConversationEngine(backends={"tts": MockTTS()}, multi_utterance=True)
+    transport = InProcessTransport()
+    session = Session(engine, transport)
+
+    run_task = asyncio.create_task(session._tts.run())
+    # Let run() park inside asyncio.wait({get_task}, timeout=0.2)
+    await asyncio.sleep(0.02)
+
+    # Same-tick: resolve q.get() with _TTS_FLUSH AND cancel parent run_task!
+    session._tts.q.put_nowait((session.state.tts_epoch, _TTS_FLUSH))
+    run_task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(run_task, timeout=2.0)
+
+    events = transport.drain_events_nowait()
+    assert not any(e.get("type") == "tts_done" for e in events), events
+
+
+@run_async
+async def test_parent_cancel_during_sentence_timeout_subtask_reap_reaps_and_raises():
+    """Major 2b: when a sentence hits its per-sentence deadline and _reap_subtask
+    is waiting for the cancelled drain subtask to finish async cleanup,
+    cancelling the parent _TTSChannel.run() task must reap the subtask completely
+    and propagate CancelledError (never swallow it and continue waiting for EOF)."""
+    import contextlib
+
+    cleanup_entered = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    cleanup_finished = asyncio.Event()
+
+    tts = _RecordingTTS(block_on="超时慢句")
+    engine = ConversationEngine(
+        backends={"tts": tts},
+        multi_utterance=True,
+        timeouts={"tts_chunk": 5.0, "tts_sentence": 0.05},
+    )
+    transport = InProcessTransport()
+    session = Session(engine, transport)
+
+    @contextlib.asynccontextmanager
+    async def _slow_cleanup_acquire(_slot: str):
+        try:
+            yield
+        finally:
+            cleanup_entered.set()
+            await release_cleanup.wait()
+            cleanup_finished.set()
+
+    session._acquire = _slow_cleanup_acquire
+
+    run_task = asyncio.create_task(session._tts.run())
+    await session._tts.enqueue_text("超时慢句。")
+    # Wait until sentence timeout fires -> task.cancel() -> drain enters __aexit__
+    await asyncio.wait_for(cleanup_entered.wait(), timeout=2.0)
+
+    # Cancel parent run_task while _reap_subtask is suspended waiting for cleanup
+    run_task.cancel()
+    await asyncio.sleep(0.02)
+    release_cleanup.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(run_task, timeout=2.0)
+
+    assert cleanup_finished.is_set(), "drain subtask must be cleanly reaped before raising"
+    events = transport.drain_events_nowait()
+    assert not any(e.get("type") == "error" for e in events), (
+        f"parent cancel must not fall through to post-timeout send_error: {events}"
+    )
+
+
+def test_first_clause_disabled_still_validates_explicit_first_params():
+    """Minor: even when first_clause_enabled=False, explicit first_* args must
+    still be validated via _resolve_char_triple rather than silently ignored."""
+    for kw in (
+        {"first_min_chars": 10, "first_max_chars": 5},
+        {"first_target_chars": 10, "first_max_chars": 5},
+        {"first_min_chars": 10, "first_target_chars": 5},
+        {"first_min_chars": -1},
+        {"first_max_chars": 0},
+        {"first_target_chars": True},
+    ):
+        with pytest.raises(ValueError):
+            LowLatencyTTSBuffer(language="zh", first_clause_enabled=False, **kw)
+
+    # Valid explicit first_* with first_clause_enabled=False passes validation
+    # and resolves active first limits to steady-state defaults.
+    buf = LowLatencyTTSBuffer(
+        language="zh",
+        first_clause_enabled=False,
+        first_min_chars=8,
+        first_max_chars=20,
+    )
+    assert (buf.first_min_chars, buf.first_target_chars, buf.first_max_chars) == (15, 24, 40)
