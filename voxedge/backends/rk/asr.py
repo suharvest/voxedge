@@ -288,6 +288,19 @@ class _RKASRStreamAdapter(ASRStream):
         )
 
     @property
+    def allow_frontend_eou_finalize(self) -> bool:
+        return bool(
+            getattr(self._inner, "allow_frontend_eou_finalize", False)
+        )
+
+    @property
+    def frontend_eou_min_audio_s(self) -> float:
+        return max(
+            0.0,
+            float(getattr(self._inner, "frontend_eou_min_audio_s", 0.0) or 0.0),
+        )
+
+    @property
     def _long_audio_threshold_s(self) -> float:
         backend = self._backend
         if backend is not None:
@@ -365,6 +378,13 @@ class _RKASRStreamAdapter(ASRStream):
 
     def cancel_and_finalize(self) -> None:
         self._live_inner().cancel_and_finalize()
+
+    def abort_partial_decode(self) -> None:
+        """Forward partial-decode abort when supported; safe no-op otherwise."""
+        inner = self._live_inner()
+        abort = getattr(inner, "abort_partial_decode", None)
+        if callable(abort):
+            abort()
 
     def get_partial(self) -> tuple[str, bool]:
         return self._live_inner().get_partial()
@@ -645,6 +665,19 @@ class RKASRBackend(ASRBackend):
     def prefer_backend_endpoint_vad(self) -> bool:
         inner = self._inner
         return bool(getattr(inner, "prefer_backend_endpoint_vad", False))
+
+    @property
+    def allow_frontend_eou_finalize(self) -> bool:
+        inner = self._inner
+        return bool(getattr(inner, "allow_frontend_eou_finalize", False))
+
+    @property
+    def frontend_eou_min_audio_s(self) -> float:
+        inner = self._inner
+        return max(
+            0.0,
+            float(getattr(inner, "frontend_eou_min_audio_s", 0.0) or 0.0),
+        )
 
     def preload(self) -> None:
         # Lazy first-load: build the inner backend (NPU init) here rather than
