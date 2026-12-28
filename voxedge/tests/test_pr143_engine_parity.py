@@ -804,3 +804,205 @@ async def test_close_with_active_asr_stamps_endpoint_and_emits_final_without_tim
     assert finals, f"expected asr_final on close, got {events}"
     assert any(e.get("text") == "关闭前说完的话" for e in finals), finals
     assert not any(e.get("type") == "error" for e in events), events
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 7. Final Codex review regression tests (3 Majors + 1 Minor)
+# ═══════════════════════════════════════════════════════════════════════
+
+
+@run_async
+async def test_slow_llm_second_sentence_after_close_not_dropped_by_200ms_timeout():
+    """Major 1: after end_input() marks asr_session_closed=True, a slow LLM
+    that speaks sentence 1 (~80ms) and then pauses 350ms (>200ms queue timeout)
+    before yielding sentence 2 + flush must NOT lose sentence 2."""
+    from voxedge.backends.base import LLMBackend, LLMEvent
+    import time
+
+    class _SlowSecondSentenceTTS(_RecordingTTS):
+        def generate_streaming(self, text, **kwargs):
+            self.spoken.append(text)
+            time.sleep(0.08)  # 80ms first-sentence synthesis
+            yield b"\x01\x00" * 16
+
+    class _SlowSecondSentenceLLM(LLMBackend):
+        @property
+        def name(self) -> str:
+            return "slow-second-sentence-llm"
+
+        async def stream(self, messages, **kw):  # pragma: no cover
+            if False:
+                yield ""
+
+        async def stream_events(self, messages, **kw):
+            yield LLMEvent(kind="text", text="第一句立刻播完。")
+            await asyncio.sleep(0.35)  # > 200ms queue poll timeout!
+            yield LLMEvent(kind="text", text="第二句延迟吐出。")
+            yield LLMEvent(kind="finish", finish_reason="stop")
+
+    tts = _SlowSecondSentenceTTS()
+    engine = ConversationEngine(
+        backends={
+            "asr": MockASR(transcript="讲两句话"),
+            "llm": _SlowSecondSentenceLLM(),
+            "tts": tts,
+        },
+        multi_utterance=True,
+        tts_language="zh",
+    )
+    transport = InProcessTransport()
+    pcm = (np.ones(512, dtype=np.int16) * 4000).tobytes()
+    await transport.feed_audio(pcm)
+    # Close immediately so asr_session_closed=True while slow LLM runs.
+    transport.end_input()
+
+    await asyncio.wait_for(engine.run(transport), timeout=5.0)
+    events = transport.drain_events_nowait()
+
+    started = [e["sentence"] for e in events if e.get("type") == "tts_started"]
+    assert started == ["第一句立刻播完。", "第二句延迟吐出。"], started
+    assert tts.spoken == ["第一句立刻播完。", "第二句延迟吐出。"]
+    dones = [e for e in events if e.get("type") == "tts_done"]
+    assert any(e.get("session_complete") is False for e in dones), dones
+    assert any(e.get("session_complete") is True for e in dones), dones
+
+
+@run_async
+async def test_tts_channel_run_propagates_parent_cancel_without_task_cancelling_py310():
+    """Major 2: tts_sequencer must not depend on Python 3.11+ Task.cancelling();
+    barge-in child cancel keeps consumer alive, while parent cancel propagates
+    immediately without hanging."""
+    import ast
+    import inspect
+    import voxedge.engine.tts_sequencer as seq_mod
+
+    tree = ast.parse(inspect.getsource(seq_mod))
+    uses_cancelling = any(
+        (isinstance(node, ast.Attribute) and node.attr == "cancelling")
+        or (isinstance(node, ast.Constant) and node.value == "cancelling")
+        for node in ast.walk(tree)
+    )
+    assert not uses_cancelling, (
+        "tts_sequencer.py must remain Python 3.10 compatible without Task.cancelling()"
+    )
+
+    # (a) Barge-in cancels child synth task -> consumer survives and speaks next turn
+    tts = _RecordingTTS(block_on="被打断的旧句")
+    engine = ConversationEngine(backends={"tts": tts}, multi_utterance=True)
+    transport = InProcessTransport()
+    session = Session(engine, transport)
+    run_task = asyncio.create_task(session._tts.run())
+
+    await session._tts.enqueue_text("被打断的旧句。")
+    assert await asyncio.to_thread(tts.in_synth.wait, 2.0)
+    session._tts.interrupt_synth()
+    await asyncio.sleep(0.05)
+    assert not run_task.done(), "barge-in child cancel must NOT kill consumer loop"
+
+    await session._tts.enqueue_text("新回合句子。")
+    session._tts.signal_close_flush()
+    await asyncio.wait_for(run_task, timeout=3.0)
+    assert "新回合句子。" in tts.spoken
+
+    # (b) Parent cancel propagates immediately even if Task lacks .cancelling()
+    tts2 = _RecordingTTS(block_on="卡住的句子")
+    engine2 = ConversationEngine(backends={"tts": tts2}, multi_utterance=True)
+    transport2 = InProcessTransport()
+    session2 = Session(engine2, transport2)
+    run_task2 = asyncio.create_task(session2._tts.run())
+
+    await session2._tts.enqueue_text("卡住的句子。")
+    assert await asyncio.to_thread(tts2.in_synth.wait, 2.0)
+    run_task2.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(run_task2, timeout=2.0)
+
+
+@run_async
+async def test_manual_response_create_followed_by_immediate_abort_drops_stale_llm_turn():
+    """Major 3: manual response.create snapshots turn_epoch synchronously before
+    create_task(); an immediate abort bumping epoch to 2 prevents the scheduled
+    response from adopting epoch 2 or enqueuing any text/flush."""
+    from voxedge.backends.base import LLMBackend, LLMEvent
+
+    llm_entered = 0
+
+    class _CountingLLM(LLMBackend):
+        @property
+        def name(self) -> str:
+            return "counting-llm"
+
+        async def stream(self, messages, **kw):  # pragma: no cover
+            if False:
+                yield ""
+
+        async def stream_events(self, messages, **kw):
+            nonlocal llm_entered
+            llm_entered += 1
+            yield LLMEvent(kind="text", text="不应入队的旧回复。")
+            yield LLMEvent(kind="finish", finish_reason="stop")
+
+    tts = _RecordingTTS()
+    engine = ConversationEngine(
+        backends={"llm": _CountingLLM(), "tts": tts},
+        multi_utterance=True,
+        auto_create_response=False,
+        tts_language="zh",
+    )
+    transport = InProcessTransport()
+    session = Session(engine, transport)
+    session._pending_response_text = "手动触发的旧问题"
+    assert session.state.tts_epoch == 0
+
+    # Schedule manual response at epoch 0, then IMMEDIATELY abort -> epoch 2
+    await session._handle_response_create({})
+    manual_task = session._manual_response_task
+    assert manual_task is not None
+    await session._bargein_tts()
+    assert session.state.tts_epoch == 2
+
+    await asyncio.wait_for(manual_task, timeout=2.0)
+
+    assert llm_entered == 0, "aborted manual response must not start LLM under epoch 2"
+    assert session._tts.q.empty(), "aborted manual response leaked text/flush into tts.q"
+    assert tts.spoken == []
+
+
+def test_low_latency_buffer_preserves_explicit_max_chars_and_rejects_contradictions():
+    """Minor 1: explicit max_chars=5 converges omitted min/target down to 5
+    without silently overwriting max_chars to 24; contradictions and mixed
+    unknown keys always raise ValueError."""
+    buf = LowLatencyTTSBuffer(language="zh", max_chars=5)
+    assert (buf.min_chars, buf.target_chars, buf.max_chars) == (5, 5, 5)
+    chunks = list(buf.add("一二三四五六七")) + list(buf.flush())
+    assert chunks == ["一二三四五", "六七"]
+
+    buf_first = LowLatencyTTSBuffer(language="zh", first_max_chars=5)
+    assert (
+        buf_first.first_min_chars,
+        buf_first.first_target_chars,
+        buf_first.first_max_chars,
+    ) == (5, 5, 5)
+    assert (buf_first.min_chars, buf_first.target_chars, buf_first.max_chars) == (15, 24, 40)
+
+    # Explicit contradictions raise ValueError directly on LowLatencyTTSBuffer
+    for kw in (
+        {"min_chars": 10, "max_chars": 5},
+        {"target_chars": 10, "max_chars": 5},
+        {"min_chars": 10, "target_chars": 5},
+        {"first_min_chars": 10, "first_max_chars": 5},
+        {"first_target_chars": 10, "first_max_chars": 5},
+        {"max_chars": 0},
+        {"max_chars": -3},
+        {"first_clause_enabled": "yes"},
+    ):
+        with pytest.raises(ValueError):
+            LowLatencyTTSBuffer(language="zh", **kw)
+
+    # Mixed valid + unknown keys in ConversationEngine raise ValueError (not TypeError)
+    with pytest.raises(ValueError):
+        ConversationEngine(
+            backends={"tts": MockTTS()},
+            low_latency_tts=True,
+            tts_buffer_options={"min_chars": 8, "unknown_key": 1},
+        )

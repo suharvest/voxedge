@@ -52,6 +52,60 @@ def _has_speakable_text(text: str) -> bool:
     return any(ch.isalnum() for ch in text)
 
 
+def _resolve_char_triple(
+    min_v: Optional[int],
+    target_v: Optional[int],
+    max_v: Optional[int],
+    *,
+    default_min: int,
+    default_target: int,
+    default_max: int,
+    prefix: str = "",
+) -> tuple[int, int, int]:
+    """Resolve and validate a ``(min, target, max)`` char-limit triple.
+
+    Explicitly provided values are NEVER silently overwritten:
+    - Non-positive / non-int / bool explicit values raise ``ValueError``.
+    - Contradictory explicit pairs (``min > target``, ``target > max``,
+      ``min > max``) raise ``ValueError``.
+    - Omitted ``target`` / ``min`` converge down to ``min(default, max)`` when
+      an explicit ``max`` is tighter than the default (e.g. ``max_chars=5``
+      yields ``(5, 5, 5)`` rather than silently raising ``max_chars`` to 24).
+    """
+    names = (f"{prefix}min_chars", f"{prefix}target_chars", f"{prefix}max_chars")
+    vals = (min_v, target_v, max_v)
+    for name, val in zip(names, vals):
+        if val is None:
+            continue
+        if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+            raise ValueError(f"{name} must be a positive int, got {val!r}")
+
+    if min_v is not None and target_v is not None and min_v > target_v:
+        raise ValueError(f"Invalid {names[0]}={min_v} > {names[1]}={target_v}")
+    if target_v is not None and max_v is not None and target_v > max_v:
+        raise ValueError(f"Invalid {names[1]}={target_v} > {names[2]}={max_v}")
+    if min_v is not None and max_v is not None and min_v > max_v:
+        raise ValueError(f"Invalid {names[0]}={min_v} > {names[2]}={max_v}")
+
+    if max_v is not None:
+        r_max = max_v
+    else:
+        r_max = max(default_max, target_v or 0, min_v or 0)
+
+    if target_v is not None:
+        r_target = target_v
+    else:
+        r_target = min(max(default_target, min_v or 0), r_max)
+
+    if min_v is not None:
+        r_min = min_v
+    else:
+        r_min = min(default_min, r_target, r_max)
+        r_min = max(min(2, r_target), r_min)
+
+    return r_min, r_target, r_max
+
+
 @dataclass
 class LowLatencyTTSBuffer:
     """Emit short TTS-ready chunks without waiting for full sentences.
@@ -98,33 +152,35 @@ class LowLatencyTTSBuffer:
             )
         )
 
-        if self.min_chars is None:
-            self.min_chars = defaults["min_chars"]
-        if self.target_chars is None:
-            self.target_chars = defaults["target_chars"]
-        if self.max_chars is None:
-            self.max_chars = defaults["max_chars"]
-        # Clamp ordering exactly as server/core/v2v.py.
-        self.min_chars = max(2, int(self.min_chars))
-        self.target_chars = max(self.min_chars, int(self.target_chars))
-        self.max_chars = max(self.target_chars, int(self.max_chars))
+        self.min_chars, self.target_chars, self.max_chars = _resolve_char_triple(
+            self.min_chars,
+            self.target_chars,
+            self.max_chars,
+            default_min=defaults["min_chars"],
+            default_target=defaults["target_chars"],
+            default_max=defaults["max_chars"],
+        )
 
         if self.first_clause_enabled is None:
             self.first_clause_enabled = not (explicit_steady and not explicit_first)
+        elif not isinstance(self.first_clause_enabled, bool):
+            raise ValueError(
+                f"first_clause_enabled must be bool, got {type(self.first_clause_enabled).__name__}"
+            )
 
         if self.first_clause_enabled:
-            if self.first_min_chars is None:
-                self.first_min_chars = first_defaults["first_min_chars"]
-            if self.first_target_chars is None:
-                self.first_target_chars = first_defaults["first_target_chars"]
-            if self.first_max_chars is None:
-                self.first_max_chars = first_defaults["first_max_chars"]
-            self.first_min_chars = max(2, int(self.first_min_chars))
-            self.first_target_chars = max(
-                self.first_min_chars, int(self.first_target_chars)
-            )
-            self.first_max_chars = max(
-                self.first_target_chars, int(self.first_max_chars)
+            (
+                self.first_min_chars,
+                self.first_target_chars,
+                self.first_max_chars,
+            ) = _resolve_char_triple(
+                self.first_min_chars,
+                self.first_target_chars,
+                self.first_max_chars,
+                default_min=first_defaults["first_min_chars"],
+                default_target=first_defaults["first_target_chars"],
+                default_max=first_defaults["first_max_chars"],
+                prefix="first_",
             )
         else:
             self.first_min_chars = self.min_chars

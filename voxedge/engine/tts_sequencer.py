@@ -315,6 +315,7 @@ class _TTSChannel:
         self._sess = sess
         self.q: asyncio.Queue = asyncio.Queue()
         self.buffer = sess._make_tts_buffer() if sess._tts_be else None
+        self._bargein_cancelled_task: asyncio.Task | None = None
 
     async def enqueue_text(
         self, chunk: str, *, epoch: int | None = None
@@ -379,6 +380,7 @@ class _TTSChannel:
         state.tts_epoch += 1
         t = state.current_tts_task
         if t is not None and not t.done():
+            self._bargein_cancelled_task = t
             t.cancel()
         stop = state.current_tts_stop
         if stop is not None:
@@ -391,11 +393,16 @@ class _TTSChannel:
         sentence between drain iterations (#5)."""
         state = self._sess.state
         state.tts_epoch += 1
+        saw_eof = False
         while not self.q.empty():
             try:
-                self.q.get_nowait()
+                item = self.q.get_nowait()
+                if item is _TTS_EOF:
+                    saw_eof = True
             except asyncio.QueueEmpty:
                 break
+        if saw_eof:
+            self.q.put_nowait(_TTS_EOF)
         if self.buffer is not None:
             reset_fn = getattr(self.buffer, "reset", None)
             if callable(reset_fn):
@@ -419,12 +426,10 @@ class _TTSChannel:
             try:
                 queued_item = await asyncio.wait_for(self.q.get(), timeout=0.2)
             except asyncio.TimeoutError:
-                # Fallback for white-box tests that call state.close_input()
-                # directly without enqueueing _TTS_EOF: only exit when the
-                # queue has genuinely drained empty.
-                if state.asr_session_closed and state.tts_flush and self.q.empty():
-                    exit_flush_epoch = state.tts_epoch
-                    break
+                # Never exit on an empty-queue timeout: slow LLM/ASR producers
+                # may still be generating after inbound close. Only the
+                # terminal ``_TTS_EOF`` sentinel (enqueued after all producers
+                # have finished) ends the loop cleanly.
                 continue
 
             if queued_item is _TTS_EOF:
@@ -570,38 +575,60 @@ class _TTSChannel:
             # M3: outer per-sentence wall-clock deadline. Covers wedges BEFORE
             # the first chunk watchdog can fire (e.g. a backend that hangs in
             # generate_streaming setup before yielding) (app/main.py:3382-3409).
+            # Use asyncio.wait (Python 3.10+ safe, no Task.cancelling() needed):
+            # - internal barge-in cancelling child ``task`` returns ``task`` in
+            #   ``done`` with ``task.cancelled() == True`` without raising
+            #   CancelledError into this consumer coroutine;
+            # - external cancellation of this consumer coroutine raises
+            #   CancelledError directly into ``except asyncio.CancelledError``,
+            #   which ALWAYS cleans up ``task`` and re-raises.
             sentence_timeout_s = sess._tts_sentence_timeout_s
             try:
-                await asyncio.wait_for(task, timeout=sentence_timeout_s)
-            except asyncio.TimeoutError:
-                logger.warning(
-                    "voxedge tts: per-sentence deadline %.1fs exceeded for "
-                    "sentence=%r — cancelling drain", sentence_timeout_s, sentence[:80],
+                done, _pending = await asyncio.wait(
+                    {task}, timeout=sentence_timeout_s
                 )
-                stop_event.set()
-                task.cancel()
-                try:
-                    await task
-                except (asyncio.CancelledError, Exception):
-                    pass
-                if not state.client_closed:
+                if task not in done:
+                    logger.warning(
+                        "voxedge tts: per-sentence deadline %.1fs exceeded for "
+                        "sentence=%r — cancelling drain",
+                        sentence_timeout_s, sentence[:80],
+                    )
+                    stop_event.set()
+                    task.cancel()
                     try:
-                        await sess._send_error(
-                            f"tts: per-sentence deadline "
-                            f"{sentence_timeout_s:.0f}s exceeded"
-                        )
-                    except Exception:
-                        logger.exception("voxedge send_error after tts deadline failed")
+                        await task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                    if not state.client_closed:
+                        try:
+                            await sess._send_error(
+                                f"tts: per-sentence deadline "
+                                f"{sentence_timeout_s:.0f}s exceeded"
+                            )
+                        except Exception:
+                            logger.exception(
+                                "voxedge send_error after tts deadline failed"
+                            )
+                elif task.cancelled():
+                    # Child synth task cancelled (barge-in via interrupt_synth):
+                    # stop synth thread and drain residual chunks, then keep
+                    # consuming future turns.
+                    if self._bargein_cancelled_task is task:
+                        self._bargein_cancelled_task = None
+                    stop_event.set()
+                    try:
+                        while True:
+                            item = audio_queue.get_nowait()
+                            if item is None:
+                                break
+                    except asyncio.QueueEmpty:
+                        pass
+                else:
+                    # Propagate any unexpected exception raised by drain().
+                    task.result()
             except asyncio.CancelledError:
-                # Distinguish child-task cancel (barge-in via interrupt_synth)
-                # from cancellation of this consumer task itself: never swallow
-                # parent cancellation or Session teardown will hang.
-                cur = asyncio.current_task()
-                cancelling = getattr(cur, "cancelling", None)
-                parent_cancelled = (
-                    (cancelling() > 0 if callable(cancelling) else False)
-                    or not task.cancelled()
-                )
+                # Parent consumer task itself was cancelled — always clean up
+                # child synth task and re-raise (never swallow parent cancel).
                 stop_event.set()
                 if not task.done():
                     task.cancel()
@@ -616,9 +643,10 @@ class _TTSChannel:
                             break
                 except asyncio.QueueEmpty:
                     pass
-                if parent_cancelled:
-                    raise
+                raise
             finally:
+                if self._bargein_cancelled_task is task:
+                    self._bargein_cancelled_task = None
                 state.current_tts_task = None
                 state.current_tts_stop = None
 

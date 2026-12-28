@@ -574,7 +574,8 @@ class Session:
             self._pending_response_text = text
             logger.info("manual response: ASR final held until response.create")
             return
-        await self._run_response(text)
+        turn_epoch = self.state.tts_epoch
+        await self._run_response(text, turn_epoch=turn_epoch)
 
     async def _handle_response_create(self, _payload: dict) -> None:
         """Start one held turn without blocking remote tool-result events."""
@@ -602,8 +603,13 @@ class Session:
             })
             return
         self._pending_response_text = None
+        # Snapshot turn_epoch synchronously BEFORE create_task() so an abort
+        # arriving before the task begins executing cannot let the cancelled
+        # manual response adopt the new post-abort epoch.
+        turn_epoch = self.state.tts_epoch
         task = asyncio.create_task(
-            self._run_response(text), name="voxedge-manual-response"
+            self._run_response(text, turn_epoch=turn_epoch),
+            name="voxedge-manual-response",
         )
         self._manual_response_task = task
 
@@ -621,9 +627,14 @@ class Session:
 
         task.add_done_callback(_clear)
 
-    async def _run_response(self, text: str) -> None:
+    async def _run_response(
+        self, text: str, *, turn_epoch: Optional[int] = None
+    ) -> None:
         """Run the existing streaming LLM/tool/TTS response for one turn."""
         if self._tts.buffer is None:
+            return
+        bound_epoch = self.state.tts_epoch if turn_epoch is None else turn_epoch
+        if self.state.tts_epoch != bound_epoch:
             return
         if self.engine.tool_registry is not None:
             # #2: run the tool loop as a cancellable task so a concurrent
@@ -633,7 +644,10 @@ class Session:
             # arriving right after create_task isn't lost to the reset.
             self.state.llm_barged = False
             task = asyncio.create_task(
-                self._llm.run([{"role": "user", "content": text}])
+                self._llm.run(
+                    [{"role": "user", "content": text}],
+                    turn_epoch=bound_epoch,
+                )
             )
             self.state.current_llm_task = task
             try:
@@ -652,20 +666,19 @@ class Session:
                 if self.state.current_llm_task is task:
                     self.state.current_llm_task = None
             return
-        turn_epoch = self.state.tts_epoch
         messages = [{"role": "user", "content": text}]
         try:
             async for ev in self._llm_be.stream_events(messages):
-                if self.state.tts_epoch != turn_epoch:
+                if self.state.tts_epoch != bound_epoch:
                     return
                 if ev.kind == "text" and ev.text:
-                    await self._tts.enqueue_text(ev.text, epoch=turn_epoch)
+                    await self._tts.enqueue_text(ev.text, epoch=bound_epoch)
                 # tool_call_delta is only reachable via the tool_registry path
                 # above; with no registry the engine never sends a tools schema
                 # so the backend never emits tool calls.
-            if self.state.tts_epoch != turn_epoch:
+            if self.state.tts_epoch != bound_epoch:
                 return
-            await self._tts.flush_and_signal(epoch=turn_epoch)
+            await self._tts.flush_and_signal(epoch=bound_epoch)
         except Exception:
             logger.exception("voxedge LLM stream failed")
 

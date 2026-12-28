@@ -96,7 +96,12 @@ class _LLMTurn:
         """
         await self._sess._tts.enqueue_text(preamble_text)
 
-    async def run(self, messages: list[dict[str, Any]]) -> None:
+    async def run(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        turn_epoch: Optional[int] = None,
+    ) -> None:
         """Server-side multi-turn LLM ↔ tool pump (spec §2/§4).
 
         Wires the ``run_turn`` driver to this ``Session``:
@@ -114,6 +119,9 @@ class _LLMTurn:
         :meth:`Session._on_asr_final` is unaffected (Phase 1 contract).
         """
         sess = self._sess
+        bound_epoch = sess.state.tts_epoch if turn_epoch is None else turn_epoch
+        if sess.state.tts_epoch != bound_epoch:
+            return
         registry = sess.engine.tool_registry
         # Prepend the server-loop system prompt (spec §5). Done once on the
         # working message list so every round re-sends the same prefix (keeps
@@ -132,14 +140,13 @@ class _LLMTurn:
             # ``registry.resolve_remote`` from the transport receive side.
             remote_send=sess.transport.send_event,
         )
-        turn_epoch = sess.state.tts_epoch
         await run_turn(
             llm=sess._llm_be,
             registry=registry,
             msg_sink=_LocalMessageSink(messages),
-            text_sink=_TTSAdapter(sess, turn_epoch=turn_epoch),
+            text_sink=_TTSAdapter(sess, turn_epoch=bound_epoch),
             should_abort=lambda: (
-                sess.state.llm_barged or sess.state.tts_epoch != turn_epoch
+                sess.state.llm_barged or sess.state.tts_epoch != bound_epoch
             ),
             ctx=ctx,
             llm_params=sess.engine.llm_params,
