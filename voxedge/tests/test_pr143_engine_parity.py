@@ -1022,17 +1022,29 @@ async def test_parent_cancel_on_same_tick_as_flush_emits_no_tts_done_and_raises(
     transport = InProcessTransport()
     session = Session(engine, transport)
 
+    entered_get = asyncio.Event()
+    dequeued: list = []
+    orig_get = session._tts.q.get
+
+    async def _instrumented_get():
+        entered_get.set()
+        item = await orig_get()
+        dequeued.append(item)
+        return item
+
+    session._tts.q.get = _instrumented_get
     run_task = asyncio.create_task(session._tts.run())
-    # Let run() park inside asyncio.wait({get_task}, timeout=0.2)
-    await asyncio.sleep(0.02)
+    await asyncio.wait_for(entered_get.wait(), timeout=2.0)
 
     # Same-tick: resolve q.get() with _TTS_FLUSH AND cancel parent run_task!
-    session._tts.q.put_nowait((session.state.tts_epoch, _TTS_FLUSH))
+    expected = (session.state.tts_epoch, _TTS_FLUSH)
+    session._tts.q.put_nowait(expected)
     run_task.cancel()
 
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(run_task, timeout=2.0)
 
+    assert dequeued == [expected], f"expected q.get() to dequeue flush on cancel tick, got {dequeued!r}"
     events = transport.drain_events_nowait()
     assert not any(e.get("type") == "tts_done" for e in events), events
 
