@@ -44,9 +44,11 @@ import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 import uuid
 import wave
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
@@ -67,7 +69,13 @@ from ._trt_edge_llm_util import (
     _split_at_silence_energy,
     _split_at_silence_vad,
 )
-from .trt_edge_llm_ipc import audio_bytes_to_mel, run_binary, write_safetensors
+from .trt_edge_llm_ipc import (
+    HOP_LENGTH,
+    SAMPLE_RATE,
+    audio_bytes_to_mel,
+    run_binary,
+    write_safetensors,
+)
 from .worker_io import WorkerExitError as _WIOExitError
 from .worker_io import WorkerIO
 
@@ -100,9 +108,15 @@ logger = logging.getLogger(__name__)
 #   EDGE_LLM_ASR_OFFLINE_SEGMENT        → offline_segment_enabled (True)
 #   EDGE_LLM_ASR_OFFLINE_SEGMENT_SEC    → offline_segment_threshold_s (6.0)
 #   EDGE_LLM_ASR_OFFLINE_MIN_SEGMENT_SEC → offline_segment_min_s (0.4)
+#   EDGE_LLM_ASR_MIN_SINGLE_SEGMENT_SEC  → min_single_segment_s (0.15)
+#   EDGE_LLM_ASR_MAX_CONTEXT_BYTES       → max_context_bytes (2048)
 #   EDGE_LLM_ASR_WORKER_WARMUP/SKIP_ASR_WARMUP → worker_warmup (True)
 #   EDGE_LLM_ASR_PREWARM_MAX            → prewarm_max (6)
 #   EDGE_LLM_ASR_CUDA_GRAPH             → worker_cuda_graph ("0")
+
+
+DEFAULT_MIN_SINGLE_SEGMENT_S = 0.15
+DEFAULT_MAX_CONTEXT_BYTES = 2048
 
 
 @dataclass
@@ -199,9 +213,124 @@ class TRTEdgeLLMASRConfig:
     # (voxedge.artifacts). None preserves the existing host-mounted behaviour.
     artifact_ref: Optional[str] = None
 
+    # Appended after artifact_ref to preserve positional-argument compatibility
+    # with pre-PR callers.
+    # Single-segment duration floor (seconds) for accumulating streams.
+    # Multi-segment utterances keep ``offline_segment_min_s`` (0.4s default) so
+    # trailing noise fragments are dropped, while short single-utterance
+    # commands (e.g. 0.2-0.35s) are preserved.
+    min_single_segment_s: float = DEFAULT_MIN_SINGLE_SEGMENT_S
+    # UTF-8 byte ceiling for normalized ASR context/hotword bias strings.
+    max_context_bytes: int = DEFAULT_MAX_CONTEXT_BYTES
+
     def __post_init__(self) -> None:
         self.max_slots = max(1, int(self.max_slots))
         self.stream_mode = (self.stream_mode or "accumulate").strip().lower()
+        if isinstance(self.min_single_segment_s, bool):
+            raise ValueError(
+                f"min_single_segment_s must be a non-negative finite float, "
+                f"got {self.min_single_segment_s!r}"
+            )
+        try:
+            min_single = float(self.min_single_segment_s)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(
+                f"min_single_segment_s must be a non-negative finite float, "
+                f"got {self.min_single_segment_s!r}"
+            ) from exc
+        if not math.isfinite(min_single) or min_single < 0.0:
+            raise ValueError(
+                f"min_single_segment_s must be a non-negative finite float, "
+                f"got {self.min_single_segment_s!r}"
+            )
+        self.min_single_segment_s = min_single
+        if (
+            isinstance(self.max_context_bytes, bool)
+            or not isinstance(self.max_context_bytes, int)
+            or self.max_context_bytes <= 0
+        ):
+            raise ValueError(
+                f"max_context_bytes must be a positive integer, "
+                f"got {self.max_context_bytes!r}"
+            )
+
+
+def _normalize_context(
+    context: Optional[str],
+    max_bytes: int = DEFAULT_MAX_CONTEXT_BYTES,
+) -> Optional[str]:
+    """Normalize optional ASR context bias text with strict typing and byte cap.
+
+    Only ``str`` and ``None`` are accepted; non-``str`` inputs log a warning and
+    are ignored (never coerced with ``str()``). Control characters (other than
+    ``\\n`` and ``\\t``) and unpaired UTF-16 surrogates are stripped so UTF-8
+    encoding cannot fail and control bytes never enter the prompt. Strings
+    exceeding ``max_bytes`` are truncated at a valid UTF-8 boundary, preserving
+    complete hotwords that fit cleanly before a delimiter and rolling back to
+    the previous comma delimiter (``,`` or ``，``) only when a token is cut mid-word.
+    """
+    if context is None:
+        return None
+    if not isinstance(context, str):
+        logger.warning(
+            "Ignoring non-str ASR context of type %s", type(context).__name__
+        )
+        return None
+    utf8_safe = (
+        context.replace("\r\n", "\n")
+        .encode("utf-8", errors="ignore")
+        .decode("utf-8")
+    )
+    cleaned = "".join(
+        ch
+        for ch in utf8_safe
+        if ch in ("\n", "\t") or unicodedata.category(ch) != "Cc"
+    ).strip()
+    if not cleaned:
+        return None
+    raw = cleaned.encode("utf-8")
+    if max_bytes > 0 and len(raw) > max_bytes:
+        truncated = raw[:max_bytes].decode("utf-8", errors="ignore")
+        next_char = cleaned[len(truncated)] if len(truncated) < len(cleaned) else ""
+        if next_char not in (",", "，", "、", ";", "；", "\n", "\t"):
+            sep_idx = max(truncated.rfind(","), truncated.rfind("，"))
+            if sep_idx > 0:
+                candidate = truncated[:sep_idx].strip()
+                if candidate:
+                    truncated = candidate
+        truncated = truncated.strip().rstrip(",，").strip()
+        logger.warning(
+            "Truncating ASR context from %d bytes to %d bytes (max_context_bytes=%d)",
+            len(raw),
+            len(truncated.encode("utf-8")),
+            max_bytes,
+        )
+        return truncated or None
+    return cleaned
+
+
+def _parse_min_single_segment_s(value: object) -> Optional[float]:
+    """Validate an optional per-stream single-segment duration floor (seconds)."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        logger.warning(
+            "Ignoring invalid stream_options['min_single_segment_s']=%r", value
+        )
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        logger.warning(
+            "Ignoring invalid stream_options['min_single_segment_s']=%r", value
+        )
+        return None
+    if not math.isfinite(parsed) or parsed < 0.0:
+        logger.warning(
+            "Ignoring invalid stream_options['min_single_segment_s']=%r", value
+        )
+        return None
+    return parsed
 
 
 class WorkerProtocolError(RuntimeError):
@@ -277,6 +406,17 @@ class TRTEdgeLLMASRBackend(ASRBackend):
     def supports_hot_reload(self) -> bool:  # type: ignore[override]
         return self._use_worker()
 
+    @property
+    def supports_stream_context(self) -> bool:
+        """Whether the active worker declared ``supports_stream_context: true``."""
+        if getattr(self, "_worker_failed", False):
+            return False
+        worker = getattr(self, "_worker", None)
+        wio = getattr(self, "_wio", None)
+        if worker is None or wio is None or worker.poll() is not None:
+            return False
+        return bool(getattr(self, "_supports_stream_context", False))
+
     def concurrency_capability(self) -> ConcurrencyCapability:
         """Declare the ASR slot-pool ceiling.
 
@@ -301,6 +441,7 @@ class TRTEdgeLLMASRBackend(ASRBackend):
         self._worker_lock = threading.Lock()
         self._restart_lock = threading.Lock()
         self._worker_ready_meta: dict = {}
+        self._supports_stream_context: bool = False
         self._worker_stderr_tail: deque[str] = deque(maxlen=80)
         self._max_slots: int = max(1, int(self._config.max_slots))
         self._wio: Optional[WorkerIO] = None
@@ -309,6 +450,7 @@ class TRTEdgeLLMASRBackend(ASRBackend):
         # payloads — only small worker-emitted dicts. Identity counters here are
         # observational provenance, NOT the official in-window mid-flight proof.
         self._diag_lock = threading.Lock()
+        self._diag_generation: int = 0
         self._latest_ifb_health: Optional[dict] = None
         self._ifb_traces: deque = deque(maxlen=64)
         self._last_health_log_at = 0.0
@@ -343,6 +485,7 @@ class TRTEdgeLLMASRBackend(ASRBackend):
         # thread per ACTUAL WIO object across repeated failed restarts.
         self._ownership_lock = threading.Lock()
         self._stdout_drain_pending: dict[int, object] = {}
+        self._stderr_drain_pending: dict[int, object] = {}
         self._wio_close_pending: dict[int, tuple] = {}
 
     # -- worker teardown (no-KILL contract) ----------------------------------
@@ -385,12 +528,18 @@ class TRTEdgeLLMASRBackend(ASRBackend):
             ):
                 return
             self._stdout_drain_pending[key] = stream  # retain: no id reuse
-        threading.Thread(
-            target=self._drain_stdout_owned,
-            args=(stream, key),
-            name="asr-worker-teardown-drain-stdout",
-            daemon=True,
-        ).start()
+        try:
+            threading.Thread(
+                target=self._drain_stdout_owned,
+                args=(stream, key),
+                name="asr-worker-teardown-drain-stdout",
+                daemon=True,
+            ).start()
+        except Exception:
+            with self._ownership_lock:
+                if self._stdout_drain_pending.get(key) is stream:
+                    del self._stdout_drain_pending[key]
+            raise
 
     def _drain_stdout_owned(self, stream, key: int) -> None:
         try:
@@ -399,6 +548,46 @@ class TRTEdgeLLMASRBackend(ASRBackend):
             with self._ownership_lock:
                 if self._stdout_drain_pending.get(key) is stream:
                     del self._stdout_drain_pending[key]
+
+    def _start_stderr_drain_once(
+        self, worker: subprocess.Popen, *, deadline_monotonic: Optional[float] = None
+    ) -> None:
+        """Start the ONE owned fallback stderr drainer for this ACTUAL stderr
+        stream, or do nothing if an earlier drainer still owns it (mirrors
+        ``_start_stdout_drain_once``)."""
+        stream = worker.stderr
+        if stream is None or getattr(stream, "closed", False):
+            return
+        key = id(stream)
+        with self._ownership_lock:
+            if key in self._stderr_drain_pending:
+                return
+            if (
+                deadline_monotonic is not None
+                and float(deadline_monotonic) - time.monotonic() <= 0.0
+            ):
+                return
+            self._stderr_drain_pending[key] = stream  # retain: no id reuse
+        try:
+            threading.Thread(
+                target=self._drain_stderr_owned,
+                args=(stream, key),
+                name="asr-worker-teardown-drain-stderr",
+                daemon=True,
+            ).start()
+        except Exception:
+            with self._ownership_lock:
+                if self._stderr_drain_pending.get(key) is stream:
+                    del self._stderr_drain_pending[key]
+            raise
+
+    def _drain_stderr_owned(self, stream, key: int) -> None:
+        try:
+            self._drain_to_void(stream)
+        finally:
+            with self._ownership_lock:
+                if self._stderr_drain_pending.get(key) is stream:
+                    del self._stderr_drain_pending[key]
 
     def _wio_close_bounded(
         self,
@@ -459,11 +648,24 @@ class TRTEdgeLLMASRBackend(ASRBackend):
                 finally:
                     done.set()
 
-            threading.Thread(
-                target=_close,
-                name="asr-restart-wio-close",
-                daemon=True,
-            ).start()
+            try:
+                threading.Thread(
+                    target=_close,
+                    name="asr-restart-wio-close",
+                    daemon=True,
+                ).start()
+            except Exception:
+                logger.debug(
+                    "WorkerIO.close() helper thread start raised during restart",
+                    exc_info=True,
+                )
+                outcome["state"] = "error"
+                done.set()
+                with self._ownership_lock:
+                    pending = self._wio_close_pending.get(key)
+                    if pending is not None and pending[0] is wio:
+                        del self._wio_close_pending[key]
+                return False
         remaining = allowed_end - time.monotonic()
         completed = bool(remaining > 0.0) and done.wait(remaining)
         if completed:
@@ -577,11 +779,20 @@ class TRTEdgeLLMASRBackend(ASRBackend):
                         if pending is not None and pending[0] is stdin:
                             del self._stdin_close_pending[key]
 
-            threading.Thread(
-                target=_close,
-                name="asr-owned-stdin-close",
-                daemon=True,
-            ).start()
+            try:
+                threading.Thread(
+                    target=_close,
+                    name="asr-owned-stdin-close",
+                    daemon=True,
+                ).start()
+            except Exception:
+                outcome["state"] = "error"
+                done.set()
+                with self._stdin_close_lock:
+                    pending = self._stdin_close_pending.get(key)
+                    if pending is not None and pending[0] is stdin:
+                        del self._stdin_close_pending[key]
+                raise
         remaining = allowed_end - time.monotonic()
         completed = bool(remaining > 0.0) and done.wait(remaining)
         if not completed:
@@ -668,22 +879,19 @@ class TRTEdgeLLMASRBackend(ASRBackend):
         # restarts of the same survivor. The shared absolute deadline is
         # passed down so no helper thread is created after expiry.
         if not stdout_has_reader:
-            self._start_stdout_drain_once(worker, deadline_monotonic=deadline)
+            try:
+                self._start_stdout_drain_once(worker, deadline_monotonic=deadline)
+            except Exception:
+                logger.debug("owned stdout drain start raised", exc_info=True)
         if (
             worker.pid not in self._stderr_drain_pids
             and worker.stderr is not None
             and not getattr(worker.stderr, "closed", False)
         ):
-            # Deadline recheck immediately before creating the stderr helper:
-            # expiry adds no new thread.
-            if deadline - time.monotonic() <= 0.0:
-                return worker.poll() is not None
-            threading.Thread(
-                target=self._drain_to_void,
-                args=(worker.stderr,),
-                name="asr-worker-teardown-drain-stderr",
-                daemon=True,
-            ).start()
+            try:
+                self._start_stderr_drain_once(worker, deadline_monotonic=deadline)
+            except Exception:
+                logger.debug("owned stderr drain start raised", exc_info=True)
         # Prompt the wrapper to close stdin; the wait is bounded by the SAME
         # deadline. When stdin is not already closed, the wrapper's own
         # close() thread is the sole closer — no raw fd / dup2 here.
@@ -764,9 +972,22 @@ class TRTEdgeLLMASRBackend(ASRBackend):
         if self._use_worker():
             with self._worker_lock:
                 self._ensure_worker()
-        self._ready = True
-        if self._use_worker():
+                if (
+                    self._worker is None
+                    or self._wio is None
+                    or self._worker_failed
+                    or self._worker.poll() is not None
+                ):
+                    self._ready = False
+                    raise RuntimeError(
+                        "ASR worker unavailable after preload ("
+                        f"{'failed: ' + (self._worker_failed_reason or 'unknown') if self._worker_failed else 'no usable WorkerIO'}"
+                        f"): {self._stderr_tail_text()}"
+                    )
+                self._ready = True
             self._warm_worker()
+        else:
+            self._ready = True
 
     def unload(self) -> None:
         """Kill the resident ASR worker subprocess to fully release GPU memory."""
@@ -907,6 +1128,13 @@ class TRTEdgeLLMASRBackend(ASRBackend):
             # (_wio is None) we still must NOT respawn over it; the request
             # paths reject explicitly when the pair is unusable.
             return
+        # Any previous worker is absent or proven dead; clear retired transport
+        # and handshake metadata before spawning so a launch/handshake/WorkerIO
+        # failure cannot retain capability provenance or an old WorkerIO from a
+        # retired process.
+        self._wio = None
+        self._worker_ready_meta = {}
+        self._supports_stream_context = False
         cmd = [
             self._config.worker_binary,
             "--engineDir",
@@ -923,105 +1151,119 @@ class TRTEdgeLLMASRBackend(ASRBackend):
         mel_filters = self._config.mel_filters_path or ""
         if mel_settings and mel_filters:
             cmd += ["--melSettings", mel_settings, "--melFilters", mel_filters]
-        self._worker = subprocess.Popen(
+        worker = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
             bufsize=1,
             env=self._worker_env(),
         )
-        self._worker_stderr_tail.clear()
-        threading.Thread(
-            target=self._drain_worker_stderr,
-            args=(self._worker,),
-            name="trt-edgellm-asr-stderr",
-            daemon=True,
-        ).start()
-        self._stderr_drain_pids.add(self._worker.pid)
-        assert self._worker.stdout is not None
-        ready_line = self._worker.stdout.readline()
-        worker = self._worker
-        failure: Optional[str] = None
-        ready: dict = {}
-        if not ready_line:
-            failure = (
-                "ASR worker failed to start (EOF before ready): "
-                + self._stderr_tail_text()
-            )
-        else:
-            try:
-                ready = json.loads(ready_line)
-            except Exception as exc:
+        self._worker = worker
+        try:
+            self._worker_stderr_tail.clear()
+            threading.Thread(
+                target=self._drain_worker_stderr,
+                args=(worker,),
+                name="trt-edgellm-asr-stderr",
+                daemon=True,
+            ).start()
+            self._stderr_drain_pids.add(worker.pid)
+            assert worker.stdout is not None
+            ready_line = worker.stdout.readline()
+            failure: Optional[str] = None
+            ready: dict = {}
+            if not ready_line:
                 failure = (
-                    f"ASR worker ready line is not valid JSON: "
-                    f"{ready_line[:200]!r} ({exc})"
+                    "ASR worker failed to start (EOF before ready): "
+                    + self._stderr_tail_text()
                 )
-            if failure is None and (
-                not isinstance(ready, dict) or ready.get("event") != "ready"
-            ):
-                failure = f"ASR worker did not become ready: {ready}"
-            if failure is None and self._config.require_ifb:
-                rejection = self._ifb_ready_rejection(
-                    ready, required_slots=max(1, int(self._config.max_slots))
-                )
-                if rejection is not None:
-                    failure = f"ASR worker ready IFB provenance rejected: {rejection}"
-        if failure is not None:
-            # Bounded OWN cleanup of the worker this call just launched:
-            # stdin EOF → bounded true-wait → owned terminate → bounded wait.
-            # Never kill/killpg; no signals to the inherited parent PGID.
-            # stdout has NO WorkerIO reader yet (backend owns it); the launch
-            # path's stderr drainer already owns stderr.
-            exited = self._shutdown_owned_worker(
-                worker, stdout_has_reader=False
+            else:
+                try:
+                    ready = json.loads(ready_line)
+                except Exception as exc:
+                    failure = (
+                        f"ASR worker ready line is not valid JSON: "
+                        f"{ready_line[:200]!r} ({exc})"
+                    )
+                if failure is None and (
+                    not isinstance(ready, dict) or ready.get("event") != "ready"
+                ):
+                    failure = f"ASR worker did not become ready: {ready}"
+                if failure is None and self._config.require_ifb:
+                    rejection = self._ifb_ready_rejection(
+                        ready, required_slots=max(1, int(self._config.max_slots))
+                    )
+                    if rejection is not None:
+                        failure = f"ASR worker ready IFB provenance rejected: {rejection}"
+            if failure is not None:
+                raise RuntimeError(failure)
+            # Construct WorkerIO before publishing handshake metadata/capability
+            # so a transport init failure can never expose a new capability
+            # alongside a missing or retired WorkerIO. Advance the diagnostic
+            # generation first so delayed telemetry from any retired reader
+            # thread is ignored.
+            new_max_slots = max(1, int(self._config.max_slots))
+            with self._diag_lock:
+                self._diag_generation += 1
+                diag_gen = self._diag_generation
+                self._latest_ifb_health = None
+                self._ifb_traces.clear()
+                self._last_health_log_at = 0.0
+            new_wio = WorkerIO(
+                worker,
+                concurrency=new_max_slots,
+                telemetry_callback=lambda ev, _g=diag_gen: self._on_worker_telemetry(
+                    ev, generation=_g
+                ),
             )
-            # Previous ready state must NEVER survive a launch/ready failure.
+        except Exception as exc:
+            # Establish fail-closed ownership before bounded cleanup so any
+            # post-spawn failure (stderr-drainer thread start, ready-line read /
+            # decode error, handshake rejection, or WorkerIO init) cannot leave
+            # stale readiness or drop tracking of a live child, and always
+            # preserves the original initialization exception.
             self._ready = False
+            self._wio = None
+            self._worker_ready_meta = {}
+            self._supports_stream_context = False
+            self._worker = worker
+            self._worker_failed = True
+            self._worker_failed_reason = f"worker init failed: {exc}"
+            try:
+                exited = self._shutdown_owned_worker(
+                    worker, stdout_has_reader=False
+                )
+            except Exception:
+                logger.warning(
+                    "ASR worker cleanup after init failure raised",
+                    exc_info=True,
+                )
+                exited = worker.poll() is not None
             if exited:
-                # Confirmed retired: clear the Popen AND any stale WIO so the
-                # pair invariant is local.
                 self._worker = None
-                self._wio = None
                 self._worker_failed = False
                 self._worker_failed_reason = None
             else:
-                # Survivor: keep the Popen reference so _ensure_worker cannot
-                # respawn a second worker over the still-live one; there is no
-                # WIO here (launch path), but the teardown's stdout drain
-                # ownership is retained in _stdout_drain_pending so a later
-                # restart of this survivor cannot start a second stdout
-                # reader. Mark unusable so requests reject explicitly.
-                self._wio = None
-                self._worker_failed = True
-                self._worker_failed_reason = f"ready handshake failed: {failure}"
                 logger.error(
-                    "ASR worker ready handshake failed and worker pid=%s "
-                    "survived EOF+TERM within the shared deadline; keeping the "
+                    "ASR worker init failed (%s) and worker pid=%s survived "
+                    "EOF+TERM within the shared deadline; keeping the "
                     "reference to prevent respawn",
+                    exc,
                     worker.pid,
                 )
-            raise RuntimeError(failure)
-        # Successful owned launch: reset stale engine diagnostics so no health
-        # from a previous worker process leaks into this one's provenance.
-        with self._diag_lock:
-            self._latest_ifb_health = None
-            self._ifb_traces.clear()
-            self._last_health_log_at = 0.0
+            raise
+        # Publish usable transport, ready metadata, and capability together.
+        self._max_slots = new_max_slots
         self._worker_ready_meta = ready
-        self._max_slots = max(1, int(self._config.max_slots))
+        self._supports_stream_context = ready.get("supports_stream_context") is True
         # A successful owned fresh launch is the ONLY place (besides a
         # confirmed retired exit) that clears the per-worker failure marker.
         self._worker_failed = False
         self._worker_failed_reason = None
-        # NB: ``_ensure_worker`` reads the worker's initial ``ready`` line
-        # itself (above) BEFORE handing stdout to the WorkerIO reader thread.
-        self._wio = WorkerIO(
-            self._worker,
-            concurrency=self._max_slots,
-            telemetry_callback=self._on_worker_telemetry,
-        )
+        self._wio = new_wio
 
     @staticmethod
     def _ifb_ready_rejection(
@@ -1054,7 +1296,9 @@ class TRTEdgeLLMASRBackend(ASRBackend):
             )
         return None
 
-    def _on_worker_telemetry(self, event: dict) -> None:
+    def _on_worker_telemetry(
+        self, event: dict, *, generation: Optional[int] = None
+    ) -> None:
         """WorkerIO telemetry sink: cache latest IFB health + bounded traces.
 
         The NATIVE worker emits telemetry with the canonical ``type`` key
@@ -1068,6 +1312,11 @@ class TRTEdgeLLMASRBackend(ASRBackend):
         """
         kind = event.get("type") or event.get("event")
         with self._diag_lock:
+            if (
+                generation is not None
+                and generation != getattr(self, "_diag_generation", 0)
+            ):
+                return
             if kind == "asr_ifb_health":
                 self._latest_ifb_health = dict(event)
             elif kind == "asr_ifb_trace":
@@ -1075,6 +1324,11 @@ class TRTEdgeLLMASRBackend(ASRBackend):
         if kind == "asr_ifb_health":
             now = time.monotonic()
             with self._diag_lock:
+                if (
+                    generation is not None
+                    and generation != getattr(self, "_diag_generation", 0)
+                ):
+                    return
                 due = now - self._last_health_log_at >= 10.0
                 if due:
                     self._last_health_log_at = now
@@ -1099,25 +1353,39 @@ class TRTEdgeLLMASRBackend(ASRBackend):
         """Additive runtime provenance snapshot (validated ready + latest IFB
         health + bounded traces). Copies only; no capability override, no HTTP
         exposure claim — HTTP surfacing is a separate integration task."""
-        with self._diag_lock:
-            health = (
-                dict(self._latest_ifb_health) if self._latest_ifb_health else None
+        # Acquire _diag_lock inside _worker_lock (same lock order as
+        # _ensure_worker/restart_worker) so worker identity, capability, ready
+        # metadata, and IFB telemetry all come from one coherent generation.
+        with self._worker_lock:
+            worker = self._worker
+            wio = self._wio
+            ready = self._ready
+            failed = bool(getattr(self, "_worker_failed", False))
+            ready_meta = dict(self._worker_ready_meta)
+            raw_supports_stream_context = bool(
+                getattr(self, "_supports_stream_context", False)
             )
-            traces = [dict(t) for t in self._ifb_traces]
+            worker_alive = worker.poll() is None if worker is not None else None
+            worker_pid = worker.pid if worker is not None else None
+            active = bool(worker_alive and not failed and wio is not None)
+            with self._diag_lock:
+                health = (
+                    dict(self._latest_ifb_health)
+                    if self._latest_ifb_health
+                    else None
+                )
+                traces = [dict(t) for t in self._ifb_traces]
         return {
             "require_ifb": bool(getattr(self._config, "require_ifb", False)),
-            "ready": self._ready,
+            "ready": ready,
             # Live snapshot from the actual owned Popen: a cached ready=True
             # after the worker died must NOT qualify IFB provenance.
-            "worker_alive": (
-                self._worker.poll() is None
-                if self._worker is not None
-                else None
-            ),
-            "worker_pid": self._worker.pid if self._worker is not None else None,
-            "validated_ready": dict(self._worker_ready_meta),
-            "latest_asr_ifb_health": health,
-            "asr_ifb_traces": traces,
+            "worker_alive": worker_alive,
+            "worker_pid": worker_pid,
+            "validated_ready": ready_meta if active else {},
+            "supports_stream_context": bool(active and raw_supports_stream_context),
+            "latest_asr_ifb_health": health if active else None,
+            "asr_ifb_traces": traces if active else [],
             "asr_ifb_trace_capacity": 64,
         }
 
@@ -1144,11 +1412,14 @@ class TRTEdgeLLMASRBackend(ASRBackend):
                     self._worker_failed = True
                     self._worker_failed_reason = reason or "request failed"
                     self._ready = False
+                    self._worker_ready_meta = {}
+                    self._supports_stream_context = False
                 else:
                     # Proven exited (or no worker): drop the pair together.
                     self._worker = None
                     self._wio = None
                     self._worker_ready_meta = {}
+                    self._supports_stream_context = False
                     self._worker_failed = False
                     self._worker_failed_reason = None
 
@@ -1158,6 +1429,7 @@ class TRTEdgeLLMASRBackend(ASRBackend):
         *,
         expected_cancel: Optional[threading.Event] = None,
         on_written: Optional["Callable[[], None]"] = None,
+        payload_finalizer: Optional["Callable[[dict, bool], dict]"] = None,
     ) -> dict:
         """Send one streaming protocol line to the worker, return its single reply.
 
@@ -1167,7 +1439,10 @@ class TRTEdgeLLMASRBackend(ASRBackend):
         marker only and is deliberately NOT passed to ``WorkerIO.request`` as a
         ``cancel_event`` — doing so would make WorkerIO emit its own second,
         autonomous cancel, duplicating the explicit ``_worker_cancel_and_wait``
-        control write.
+        control write. ``payload_finalizer``, when supplied, receives
+        ``(input_data, supports_stream_context)`` bound to the exact worker
+        established by ``_ensure_worker()`` under ``_worker_lock`` so ``begin``
+        capability negotiation cannot race worker restarts or replacements.
         """
         req_event = input_data.get("event") if isinstance(input_data, dict) else None
         req_id = input_data.get("id") if isinstance(input_data, dict) else None
@@ -1177,6 +1452,13 @@ class TRTEdgeLLMASRBackend(ASRBackend):
             wio = self._wio
             failed = self._worker_failed
             failed_reason = self._worker_failed_reason
+            supports_stream_context = bool(
+                not failed
+                and worker is not None
+                and wio is not None
+                and worker.poll() is None
+                and getattr(self, "_supports_stream_context", False)
+            )
         if worker is None or wio is None or failed:
             # Explicit rejection, NOT an assert: a failed-ready survivor keeps
             # a live Popen with no usable WorkerIO, and a failed request against
@@ -1188,6 +1470,10 @@ class TRTEdgeLLMASRBackend(ASRBackend):
                 f"{'failed: ' + failed_reason if failed else ('live process without WorkerIO' if worker is not None else 'no worker')}"
                 f"): {stderr}"
             )
+        if payload_finalizer is not None:
+            input_data = payload_finalizer(input_data, supports_stream_context)
+            req_event = input_data.get("event") if isinstance(input_data, dict) else None
+            req_id = input_data.get("id") if isinstance(input_data, dict) else None
         try:
             output_data: Optional[dict] = None
             if on_written is None:
@@ -1396,6 +1682,7 @@ class TRTEdgeLLMASRBackend(ASRBackend):
                 # Ownership markers stay in place through teardown; only
                 # _worker_ready_meta is invalidated up front.
                 self._worker_ready_meta = {}
+                self._supports_stream_context = False
                 wio = self._wio
                 # If the initial locks consumed the entire shared budget, no
                 # WIO close thread is started at all.
@@ -1474,15 +1761,16 @@ class TRTEdgeLLMASRBackend(ASRBackend):
                 self._wio = None
                 self._worker_failed = False
                 self._worker_failed_reason = None
+                # Successful owned restart: drop any diagnostics from the
+                # discarded worker inside _worker_lock and advance the
+                # generation so late reader callbacks cannot repopulate them.
+                with self._diag_lock:
+                    self._diag_generation += 1
+                    self._latest_ifb_health = None
+                    self._ifb_traces.clear()
+                    self._last_health_log_at = 0.0
             finally:
                 self._worker_lock.release()
-            # Successful owned restart: drop any diagnostics from the discarded
-            # worker so no stale engine health/trace survives into the next
-            # launch.
-            with self._diag_lock:
-                self._latest_ifb_health = None
-                self._ifb_traces.clear()
-                self._last_health_log_at = 0.0
         finally:
             self._restart_lock.release()
         logger.info("ASR worker restarted (will respawn on next request)")
@@ -1600,20 +1888,39 @@ class TRTEdgeLLMASRBackend(ASRBackend):
         return canonical
 
     def _transcribe_worker(
-        self, mel_path: str, elapsed_mel_s: float, language: str = "auto"
+        self,
+        mel_path: str,
+        elapsed_mel_s: float,
+        language: str = "auto",
+        context: Optional[str] = None,
     ) -> TranscriptionResult:
         req_id = uuid.uuid4().hex
         canonical_language = self._canonical_worker_language(language)
+        norm_context = _normalize_context(
+            context,
+            max_bytes=getattr(
+                self._config, "max_context_bytes", DEFAULT_MAX_CONTEXT_BYTES
+            ),
+        )
+        messages: list[dict] = []
+        if norm_context is not None:
+            messages.append({"role": "system", "content": norm_context})
+        messages.append(
+            {
+                "role": "user",
+                "content": [{"type": "audio", "audio": mel_path}],
+            }
+        )
+        if canonical_language is not None:
+            messages.append({
+                "role": "assistant",
+                "content": f"language {canonical_language}<asr_text>",
+            })
         input_data = {
             "id": req_id,
             "requests": [
                 {
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": [{"type": "audio", "audio": mel_path}],
-                        }
-                    ],
+                    "messages": messages,
                 }
             ],
             "batch_size": 1,
@@ -1624,11 +1931,6 @@ class TRTEdgeLLMASRBackend(ASRBackend):
             "apply_chat_template": True,
             "add_generation_prompt": canonical_language is None,
         }
-        if canonical_language is not None:
-            input_data["requests"][0]["messages"].append({
-                "role": "assistant",
-                "content": f"language {canonical_language}<asr_text>",
-            })
         with self._worker_lock:
             self._ensure_worker()
             worker = self._worker
@@ -1787,6 +2089,7 @@ class TRTEdgeLLMASRBackend(ASRBackend):
         self,
         audio_bytes: bytes,
         language: str = "auto",
+        context: Optional[str] = None,
     ) -> TranscriptionResult:
         """Transcribe audio via the resident C++ worker (or one-shot binary)."""
         if not self._ready:
@@ -1796,16 +2099,31 @@ class TRTEdgeLLMASRBackend(ASRBackend):
         # silent short audio), so silence handling cannot weaken the worker
         # language contract.
         self._canonical_worker_language(language)
+        norm_context = _normalize_context(
+            context,
+            max_bytes=getattr(
+                self._config, "max_context_bytes", DEFAULT_MAX_CONTEXT_BYTES
+            ),
+        )
 
-        if self._config.offline_segment_enabled:
+        audio = None
+        sample_rate = SAMPLE_RATE
+        duration_s = 0.0
+        if self._config.offline_segment_enabled or not self._config.request_audio_wav:
             try:
                 audio, sample_rate = _wav_bytes_to_float_audio(audio_bytes)
                 duration_s = len(audio) / max(sample_rate, 1)
             except Exception:
                 audio = None
-                sample_rate = 16000
+                sample_rate = SAMPLE_RATE
                 duration_s = 0.0
+
+        if self._config.offline_segment_enabled:
             if audio is not None and duration_s > self._config.offline_segment_threshold_s:
+                if norm_context is not None:
+                    return self._transcribe_segmented_offline(
+                        audio, sample_rate, language, context=norm_context
+                    )
                 return self._transcribe_segmented_offline(audio, sample_rate, language)
             if audio is not None and self._is_effectively_silent_segment(audio, sample_rate):
                 return TranscriptionResult(
@@ -1822,21 +2140,49 @@ class TRTEdgeLLMASRBackend(ASRBackend):
                     },
                 )
 
+        if not self._config.request_audio_wav and audio is not None:
+            resampled_len = (
+                len(audio)
+                if sample_rate == SAMPLE_RATE
+                else int(round(len(audio) * SAMPLE_RATE / max(sample_rate, 1)))
+            )
+            if resampled_len < HOP_LENGTH:
+                return TranscriptionResult(
+                    text="",
+                    language=None,
+                    meta={
+                        "segmented": False,
+                        "requested_language": language,
+                        "original_duration_s": round(duration_s, 3),
+                        "skipped_short_audio": True,
+                        "empty_segments": 0,
+                        "failed_segments": 0,
+                    },
+                )
+
         with tempfile.TemporaryDirectory(prefix="trt_edgellm_asr_") as tmpdir:
             audio_path, elapsed_prep_s = self._prepare_worker_audio(audio_bytes, tmpdir)
 
             if self._use_worker():
+                if norm_context is not None:
+                    return self._transcribe_worker(
+                        audio_path, elapsed_prep_s, language, context=norm_context
+                    )
                 return self._transcribe_worker(audio_path, elapsed_prep_s, language)
 
+            messages: list[dict] = []
+            if norm_context is not None:
+                messages.append({"role": "system", "content": norm_context})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": [{"type": "audio", "audio": audio_path}],
+                }
+            )
             input_data = {
                 "requests": [
                     {
-                        "messages": [
-                            {
-                                "role": "user",
-                                "content": [{"type": "audio", "audio": audio_path}],
-                            }
-                        ],
+                        "messages": messages,
                     }
                 ],
                 "batch_size": 1,
@@ -1897,8 +2243,16 @@ class TRTEdgeLLMASRBackend(ASRBackend):
         audio: np.ndarray,
         sample_rate: int,
         language: str,
+        *,
+        context: Optional[str] = None,
     ) -> TranscriptionResult:
         """Split long offline WAV uploads before sending them to the worker."""
+        norm_context = _normalize_context(
+            context,
+            max_bytes=getattr(
+                self._config, "max_context_bytes", DEFAULT_MAX_CONTEXT_BYTES
+            ),
+        )
         if sample_rate != 16000:
             ratio = 16000 / sample_rate
             new_len = max(1, int(round(len(audio) * ratio)))
@@ -1938,7 +2292,12 @@ class TRTEdgeLLMASRBackend(ASRBackend):
                 continue
             wav_bytes = _float_audio_to_wav_bytes(seg, sample_rate)
             try:
-                result = self.transcribe(wav_bytes, language=language)
+                if norm_context is not None:
+                    result = self.transcribe(
+                        wav_bytes, language=language, context=norm_context
+                    )
+                else:
+                    result = self.transcribe(wav_bytes, language=language)
             except Exception as exc:
                 failed_segments += 1
                 logger.warning(
@@ -1999,13 +2358,48 @@ class TRTEdgeLLMASRBackend(ASRBackend):
             },
         )
 
-    def create_stream(self, language: str = "auto") -> ASRStream:
-        """Accumulate stream audio and run the resident worker on finalize."""
+    def create_stream(
+        self,
+        language: str = "auto",
+        stream_options: Optional[Mapping[str, object]] = None,
+    ) -> ASRStream:
+        """Create a streaming ASR session (worker or accumulate mode).
+
+        Optional ``stream_options`` keys consumed by this backend:
+          * ``context`` (``str``): per-session prompt/hotword bias text.
+          * ``min_single_segment_s`` (``float``): single-segment duration floor
+            override (seconds) for accumulate mode.
+        Unknown keys (e.g. backend-specific VAD options) are ignored.
+        """
         if not self._ready:
             raise RuntimeError("ASR backend not preloaded")
+        context: Optional[str] = None
+        min_single_segment_s: Optional[float] = None
+        if stream_options is not None:
+            if not isinstance(stream_options, Mapping):
+                raise TypeError(
+                    f"stream_options must be a mapping or None, "
+                    f"got {type(stream_options).__name__}"
+                )
+            context = _normalize_context(
+                stream_options.get("context"),
+                max_bytes=getattr(
+                    self._config, "max_context_bytes", DEFAULT_MAX_CONTEXT_BYTES
+                ),
+            )
+            min_single_segment_s = _parse_min_single_segment_s(
+                stream_options.get("min_single_segment_s")
+            )
         if self._use_streaming_worker():
-            return _TRTEdgeLLMStreamingASRStream(self, language=language)
-        return _TRTEdgeLLMAccumulatingASRStream(self, language=language)
+            return _TRTEdgeLLMStreamingASRStream(
+                self, language=language, context=context
+            )
+        return _TRTEdgeLLMAccumulatingASRStream(
+            self,
+            language=language,
+            context=context,
+            min_single_segment_s=min_single_segment_s,
+        )
 
 
 def _float_audio_to_wav_bytes(audio: np.ndarray, sample_rate: int) -> bytes:
@@ -2110,12 +2504,37 @@ class _TRTEdgeLLMAccumulatingASRStream(ASRStream):
     #: 只持有 Python 侧的 _chunks 列表，没有 worker 会话/槽位（不发 begin），
     #: 随对象回收即可。
     OWNS_RESOURCES = False
-    def __init__(self, backend: TRTEdgeLLMASRBackend, language: str = "auto"):
+
+    def __init__(
+        self,
+        backend: TRTEdgeLLMASRBackend,
+        language: str = "auto",
+        *,
+        context: Optional[str] = None,
+        min_single_segment_s: Optional[float] = None,
+    ):
         self._backend = backend
         self._language = language
+        self._context = _normalize_context(
+            context,
+            max_bytes=getattr(
+                backend._config, "max_context_bytes", DEFAULT_MAX_CONTEXT_BYTES
+            ),
+        )
+        self._min_single_segment_s = _parse_min_single_segment_s(min_single_segment_s)
         self._chunks: list[np.ndarray] = []
         self._cancelled = False
         self._final_text_cache = ""
+
+    @property
+    def supports_stream_context(self) -> bool:
+        """Accumulate mode injects context as a system message on every segment."""
+        return True
+
+    @property
+    def context_applied(self) -> bool:
+        """Whether a non-empty context string will be sent on offline segments."""
+        return self._context is not None
 
     def accept_waveform(self, sample_rate: int, samples: np.ndarray) -> None:
         if self._cancelled:
@@ -2156,15 +2575,29 @@ class _TRTEdgeLLMAccumulatingASRStream(ASRStream):
         except Exception:
             segments = [audio]
 
-        MIN_SEG_S = 0.4
+        single_min_s = (
+            self._min_single_segment_s
+            if getattr(self, "_min_single_segment_s", None) is not None
+            else float(getattr(self._backend._config, "min_single_segment_s", 0.15))
+        )
+        multi_min_s = float(getattr(self._backend._config, "offline_segment_min_s", 0.4))
+        min_seg_s = single_min_s if len(segments) == 1 else multi_min_s
+        context = getattr(self, "_context", None)
         texts: list[str] = []
         detected_language: Optional[str] = None
         for seg in segments:
-            if len(seg) / 16000 < MIN_SEG_S:
+            if len(seg) / 16000 < min_seg_s:
+                continue
+            if not self._backend._config.request_audio_wav and len(seg) < HOP_LENGTH:
                 continue
             wav_bytes = _float_audio_to_wav_bytes(seg, 16000)
             try:
-                result = self._backend.transcribe(wav_bytes, language=self._language)
+                if context is not None:
+                    result = self._backend.transcribe(
+                        wav_bytes, language=self._language, context=context
+                    )
+                else:
+                    result = self._backend.transcribe(wav_bytes, language=self._language)
             except Exception as e:
                 logging.getLogger(__name__).warning(
                     "TRT-EdgeLLM ASR segment failed (%.1fs): %s",
@@ -2204,9 +2637,27 @@ class _TRTEdgeLLMStreamingASRStream(ASRStream):
     #: close() 必须向 worker 发 end 归还槽位（max_slots=1，漏一个 ASR 就死）。
     OWNS_RESOURCES = True
 
-    def __init__(self, backend: TRTEdgeLLMASRBackend, language: str = "auto"):
+    def __init__(
+        self,
+        backend: TRTEdgeLLMASRBackend,
+        language: str = "auto",
+        *,
+        context: Optional[str] = None,
+    ):
         self._backend = backend
         self._language = language
+        self._context = _normalize_context(
+            context,
+            max_bytes=getattr(
+                backend._config, "max_context_bytes", DEFAULT_MAX_CONTEXT_BYTES
+            ),
+        )
+        # Capability and application state are bound atomically to the actual
+        # worker established inside _begin() -> _worker_request() under
+        # _worker_lock (never snapshotted before _ensure_worker()).
+        self._supports_stream_context = False
+        self._context_applied = False
+        self._warned_unsupported_stream_context = False
         self._session_id = uuid.uuid4().hex
         self._sample_rate = 16000
         self._hop_samples = max(
@@ -2260,6 +2711,18 @@ class _TRTEdgeLLMStreamingASRStream(ASRStream):
         self._inflight_count: dict[str, int] = {}
         self._begin()
 
+    @property
+    def supports_stream_context(self) -> bool:
+        """Whether the worker declared ``supports_stream_context: true``."""
+        with self._state_lock:
+            return bool(self._supports_stream_context)
+
+    @property
+    def context_applied(self) -> bool:
+        """Whether non-empty context is actually forwarded in ``begin['context']``."""
+        with self._state_lock:
+            return bool(self._context_applied)
+
     # ------------------------------------------------------------------
     # Native cancel state helpers (no IO, short-lock only)
     # ------------------------------------------------------------------
@@ -2303,7 +2766,11 @@ class _TRTEdgeLLMStreamingASRStream(ASRStream):
             return self._inflight_count.get(sid, 0)
 
     def _ordinary_request(
-        self, payload: dict, *, on_written=None
+        self,
+        payload: dict,
+        *,
+        on_written=None,
+        payload_finalizer=None,
     ) -> dict:
         """Send one ordinary begin/chunk/end request with in-flight accounting.
 
@@ -2321,13 +2788,12 @@ class _TRTEdgeLLMStreamingASRStream(ASRStream):
         else:
             marker = None
         try:
-            if on_written is None:
-                return self._backend._worker_request(
-                    payload, expected_cancel=marker
-                )
-            return self._backend._worker_request(
-                payload, expected_cancel=marker, on_written=on_written
-            )
+            kwargs: dict = {"expected_cancel": marker}
+            if on_written is not None:
+                kwargs["on_written"] = on_written
+            if payload_finalizer is not None:
+                kwargs["payload_finalizer"] = payload_finalizer
+            return self._backend._worker_request(payload, **kwargs)
         finally:
             if isinstance(sid, str) and sid:
                 self._inflight_dec(sid)
@@ -2521,7 +2987,37 @@ class _TRTEdgeLLMStreamingASRStream(ASRStream):
         }
         if self._language and self._language != "auto":
             ev["force_language"] = self._language
-        resp = self._ordinary_request(ev, on_written=begin_ev.set)
+
+        def _finalize_begin(payload: dict, supports_stream_context: bool) -> dict:
+            applied = bool(self._context is not None and supports_stream_context)
+            should_warn = False
+            with self._state_lock:
+                self._supports_stream_context = supports_stream_context
+                self._context_applied = applied
+                if supports_stream_context:
+                    self._warned_unsupported_stream_context = False
+                elif (
+                    self._context is not None
+                    and not self._warned_unsupported_stream_context
+                ):
+                    self._warned_unsupported_stream_context = True
+                    should_warn = True
+            if should_warn:
+                logger.warning(
+                    "qwen3_asr_worker did not declare supports_stream_context=true "
+                    "in ready handshake; normal streaming decode will NOT consume "
+                    "begin['context'] (leaving it empty). Context remains available "
+                    "for offline/empty-short fallback paths only; switch "
+                    "stream_mode='accumulate' or upgrade qwen3_asr_worker for "
+                    "streaming hotwords."
+                )
+            finalized = dict(payload)
+            finalized["context"] = self._context if applied else ""
+            return finalized
+
+        resp = self._ordinary_request(
+            ev, on_written=begin_ev.set, payload_finalizer=_finalize_begin
+        )
         # The begin gate only needs the write barrier, which on_written sets.
         if resp.get("event") == "cancelled":
             # A begin can itself observe an armed cancel; record it (this
@@ -2747,7 +3243,13 @@ class _TRTEdgeLLMStreamingASRStream(ASRStream):
         if (not stripped or short_trigger) and enough_audio:
             try:
                 wav_bytes = _float_audio_to_wav_bytes(self._audio_accum, self._sample_rate)
-                result = self._backend.transcribe(wav_bytes, language=self._language)
+                context = getattr(self, "_context", None)
+                if context is not None:
+                    result = self._backend.transcribe(
+                        wav_bytes, language=self._language, context=context
+                    )
+                else:
+                    result = self._backend.transcribe(wav_bytes, language=self._language)
                 offline = (result.text or "").strip()
                 # For empty finals: accept any non-empty offline text. For a
                 # short non-empty final: only replace when offline is strictly
@@ -3005,6 +3507,40 @@ def build_config_from_env(env: "dict | None" = None) -> TRTEdgeLLMASRConfig:
     except ValueError:
         min_audio_frames = 100
 
+    min_single_raw = env.get("EDGE_LLM_ASR_MIN_SINGLE_SEGMENT_SEC")
+    if min_single_raw is None or (
+        isinstance(min_single_raw, str) and not min_single_raw.strip()
+    ):
+        manifest_min_single = manifest.get("min_single_segment_s")
+        min_single_segment_s = (
+            DEFAULT_MIN_SINGLE_SEGMENT_S
+            if manifest_min_single is None
+            or (
+                isinstance(manifest_min_single, str)
+                and not manifest_min_single.strip()
+            )
+            else manifest_min_single
+        )
+    else:
+        min_single_segment_s = float(min_single_raw)
+
+    max_context_raw = env.get("EDGE_LLM_ASR_MAX_CONTEXT_BYTES")
+    if max_context_raw is None or (
+        isinstance(max_context_raw, str) and not max_context_raw.strip()
+    ):
+        manifest_max_context = manifest.get("max_context_bytes")
+        if manifest_max_context is None or (
+            isinstance(manifest_max_context, str)
+            and not manifest_max_context.strip()
+        ):
+            max_context_bytes = DEFAULT_MAX_CONTEXT_BYTES
+        elif isinstance(manifest_max_context, str):
+            max_context_bytes = int(manifest_max_context)
+        else:
+            max_context_bytes = manifest_max_context
+    else:
+        max_context_bytes = int(max_context_raw)
+
     return TRTEdgeLLMASRConfig(
         # --- paths (all resolved from passed env dict) ---
         asr_binary=env.get("EDGE_LLM_ASR_BIN", manifest.get("asr_binary", _asr_binary_e())),
@@ -3081,4 +3617,7 @@ def build_config_from_env(env: "dict | None" = None) -> TRTEdgeLLMASRConfig:
         worker_warmup=worker_warmup,
         prewarm_max=prewarm_max,
         worker_cuda_graph=env.get("EDGE_LLM_ASR_CUDA_GRAPH", "0"),
+        # --- appended fields ---
+        min_single_segment_s=min_single_segment_s,
+        max_context_bytes=max_context_bytes,
     )

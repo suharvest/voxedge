@@ -148,10 +148,10 @@ class ASRSessionManager:
         # defaults, so existing callers are unaffected.
         self._stream_options = dict(stream_options or {})
         # Lazily resolved: does the backend's create_stream accept
-        # stream_options? Only the RK adapter does today; Jetson (TRT Edge-LLM,
-        # Paraformer) and Sherpa take ``language`` only, so forwarding
-        # unconditionally would raise TypeError and fail ASR outright whenever
-        # an operator default or session override is set.
+        # stream_options? RK and TRT Edge-LLM accept stream_options; Paraformer
+        # and Sherpa take ``language`` only, so forwarding unconditionally would
+        # raise TypeError and fail ASR outright whenever an operator default or
+        # session override is set.
         self._accepts_stream_options: Optional[bool] = None
         self._coord = coord  # BackendCoordinator (optional)
         # M2: sample_rate injected (prod hardcoded 16000 in accept_audio,
