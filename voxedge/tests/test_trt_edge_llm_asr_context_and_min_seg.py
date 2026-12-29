@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import io
 import json
 import math
 import threading
@@ -35,6 +36,8 @@ from voxedge.backends.jetson.trt_edge_llm_asr import (
     _TRTEdgeLLMAccumulatingASRStream,
     _TRTEdgeLLMStreamingASRStream,
     _float_audio_to_wav_bytes,
+    _normalize_context,
+    _parse_min_single_segment_s,
     build_config_from_env,
 )
 from voxedge.engine.asr_session_manager import ASRSessionManager
@@ -77,14 +80,35 @@ def _make_backend(
     *,
     worker_io: _FakeWorkerIO | None = None,
     ready: bool = True,
+    supports_stream_context: bool = False,
 ) -> TRTEdgeLLMASRBackend:
     backend = TRTEdgeLLMASRBackend(config or TRTEdgeLLMASRConfig())
     backend._ready = ready
+    backend._supports_stream_context = supports_stream_context
     if worker_io is not None:
         backend._worker = _FakeProcess()
         backend._wio = worker_io
         backend._ensure_worker = lambda: None
     return backend
+
+
+class _FakePopen:
+    def __init__(self, ready_payload: dict, *, pid: int = 4242):
+        self.pid = pid
+        self.stdin = io.StringIO()
+        self.stdout = io.StringIO(json.dumps(ready_payload) + "\n")
+        self.stderr = io.StringIO("")
+        self._returncode = None
+
+    def poll(self):
+        return self._returncode
+
+    def terminate(self):
+        self._returncode = 0
+
+    def wait(self, timeout=None):
+        self._returncode = 0
+        return 0
 
 
 def _voiced_audio(seconds: float, sr: int = 16000) -> np.ndarray:
@@ -96,38 +120,300 @@ def _voiced_audio(seconds: float, sr: int = 16000) -> np.ndarray:
 # ── 1. Config & env-boundary contract ─────────────────────────────────────────
 
 
+# Expected exact field order from baseline commit 4982f94 (pre-PR #19).
+_BASELINE_4982F94_CONFIG_FIELDS = [
+    "asr_binary",
+    "worker_binary",
+    "plugin_path",
+    "engine_dir",
+    "audio_encoder_dir",
+    "use_worker",
+    "mel_tensor_name",
+    "max_mel_frames",
+    "max_slots",
+    "require_ifb",
+    "stream_mode",
+    "stream_chunk_sec",
+    "stream_unfixed_chunks",
+    "stream_unfixed_tokens",
+    "segment_cap_sec",
+    "mel_settings_path",
+    "mel_filters_path",
+    "request_audio_wav",
+    "temperature",
+    "top_p",
+    "top_k",
+    "max_generate_length",
+    "min_audio_frames",
+    "collapse_repetition",
+    "offline_segment_enabled",
+    "offline_segment_threshold_s",
+    "offline_segment_min_s",
+    "offline_rescue_max_words",
+    "worker_warmup",
+    "prewarm_max",
+    "worker_cuda_graph",
+    "extra_worker_env",
+    "artifact_ref",
+]
+
+
+def test_config_positional_backward_compat_with_4982f94():
+    field_names = [f.name for f in dataclasses.fields(TRTEdgeLLMASRConfig)]
+    assert field_names[: len(_BASELINE_4982F94_CONFIG_FIELDS)] == (
+        _BASELINE_4982F94_CONFIG_FIELDS
+    )
+    assert field_names[len(_BASELINE_4982F94_CONFIG_FIELDS) :] == [
+        "min_single_segment_s",
+        "max_context_bytes",
+    ]
+
+    positional_values = [
+        "/bin/asr",
+        "/bin/worker",
+        "/lib/plugin.so",
+        "/engines/llm",
+        "/engines/audio",
+        False,
+        "custom_mel",
+        4096,
+        3,
+        True,
+        "worker",
+        0.25,
+        4,
+        7,
+        4.5,
+        "/tmp/mel_settings.json",
+        "/tmp/mel_filters.bin",
+        True,
+        0.7,
+        0.9,
+        4,
+        128,
+        50,
+        False,
+        False,
+        8.0,
+        0.6,
+        2,
+        False,
+        3,
+        "1",
+        {"FOO": "bar"},
+        "artifact-v1",
+    ]
+    cfg = TRTEdgeLLMASRConfig(*positional_values)
+    for name, expected in zip(_BASELINE_4982F94_CONFIG_FIELDS, positional_values):
+        assert getattr(cfg, name) == expected
+    assert cfg.min_single_segment_s == pytest.approx(0.15)
+    assert cfg.max_context_bytes == 2048
+
+
 def test_config_min_single_segment_s_default_and_replace():
     cfg = TRTEdgeLLMASRConfig()
     assert cfg.min_single_segment_s == pytest.approx(0.15)
     assert cfg.offline_segment_min_s == pytest.approx(0.4)
+    assert cfg.max_context_bytes == 2048
     field_names = {f.name for f in dataclasses.fields(TRTEdgeLLMASRConfig)}
     assert "min_single_segment_s" in field_names
-    replaced = dataclasses.replace(cfg, min_single_segment_s=0.22)
+    assert "max_context_bytes" in field_names
+    replaced = dataclasses.replace(
+        cfg, min_single_segment_s=0.22, max_context_bytes=512
+    )
     assert replaced.min_single_segment_s == pytest.approx(0.22)
+    assert replaced.max_context_bytes == 512
     assert TRTEdgeLLMASRConfig(min_single_segment_s=0.0).min_single_segment_s == 0.0
 
 
-@pytest.mark.parametrize("bad_value", [-0.1, True, False, math.nan, math.inf])
+@pytest.mark.parametrize("bad_value", [-0.1, True, False, math.nan, math.inf, 10**1000])
 def test_config_rejects_invalid_min_single_segment_s(bad_value):
     with pytest.raises(ValueError, match="min_single_segment_s"):
         TRTEdgeLLMASRConfig(min_single_segment_s=bad_value)
 
 
-def test_build_config_from_env_min_single_segment_s_and_no_ovs_env_coupling():
+@pytest.mark.parametrize("bad_value", [0, -1, True, False, 1.5, "2048", None])
+def test_config_rejects_invalid_max_context_bytes(bad_value):
+    with pytest.raises(ValueError, match="max_context_bytes"):
+        TRTEdgeLLMASRConfig(max_context_bytes=bad_value)
+
+
+def test_build_config_from_env_min_single_segment_s_and_no_ovs_env_coupling(tmp_path):
     assert build_config_from_env({}).min_single_segment_s == pytest.approx(0.15)
+    assert build_config_from_env({}).max_context_bytes == 2048
     assert build_config_from_env(
         {"EDGE_LLM_ASR_MIN_SINGLE_SEGMENT_SEC": "0.25"}
     ).min_single_segment_s == pytest.approx(0.25)
+    assert build_config_from_env(
+        {"EDGE_LLM_ASR_MAX_CONTEXT_BYTES": "1024"}
+    ).max_context_bytes == 1024
+
+    # Empty string env vars fall back to defaults without raising ValueError.
+    empty_env_cfg = build_config_from_env(
+        {
+            "EDGE_LLM_ASR_MIN_SINGLE_SEGMENT_SEC": "",
+            "EDGE_LLM_ASR_MAX_CONTEXT_BYTES": "   ",
+        }
+    )
+    assert empty_env_cfg.min_single_segment_s == pytest.approx(0.15)
+    assert empty_env_cfg.max_context_bytes == 2048
+
+    # Manifest null values fall back to defaults without raising ValueError.
+    manifest_null = tmp_path / "manifest_null.json"
+    manifest_null.write_text(
+        json.dumps({"min_single_segment_s": None, "max_context_bytes": None}),
+        encoding="utf-8",
+    )
+    null_cfg = build_config_from_env({"EDGE_LLM_ASR_MANIFEST": str(manifest_null)})
+    assert null_cfg.min_single_segment_s == pytest.approx(0.15)
+    assert null_cfg.max_context_bytes == 2048
+
+    # Manifest explicit values apply when env vars are absent or empty.
+    manifest_vals = tmp_path / "manifest_vals.json"
+    manifest_vals.write_text(
+        json.dumps({"min_single_segment_s": 0.2, "max_context_bytes": 512}),
+        encoding="utf-8",
+    )
+    val_cfg = build_config_from_env(
+        {
+            "EDGE_LLM_ASR_MANIFEST": str(manifest_vals),
+            "EDGE_LLM_ASR_MIN_SINGLE_SEGMENT_SEC": "",
+            "EDGE_LLM_ASR_MAX_CONTEXT_BYTES": "",
+        }
+    )
+    assert val_cfg.min_single_segment_s == pytest.approx(0.2)
+    assert val_cfg.max_context_bytes == 512
+
     # voxedge must NOT read OVS_* ASR env vars (product-layer responsibility).
     cfg = build_config_from_env(
         {
             "OVS_ASR_MIN_SINGLE_SEGMENT_S": "0.05",
+            "OVS_ASR_MAX_CONTEXT_BYTES": "64",
             "OVS_ASR_CONTEXT_FILE": "/tmp/should_not_be_read.txt",
             "OVS_ASR_CONTEXT_PROMPT": "forbidden",
             "OVS_ASR_FORCE_ACCUMULATE": "1",
         }
     )
     assert cfg.min_single_segment_s == pytest.approx(0.15)
+    assert cfg.max_context_bytes == 2048
+
+
+# ── 1b. Context normalization, sanitization & UTF-8 byte cap ─────────────────
+
+
+@pytest.mark.parametrize("bad_ctx", [False, True, [], {}, 123, 3.14, b"bytes"])
+def test_normalize_context_ignores_non_str_without_coercion(bad_ctx, caplog):
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        assert _normalize_context(bad_ctx) is None
+    assert any("non-str" in r.message for r in caplog.records)
+
+    wio = _FakeWorkerIO()
+    backend = _make_backend(worker_io=wio)
+    backend._transcribe_worker("/tmp/mel.safetensors", 0.01, "zh", context=bad_ctx)
+    assert [m["role"] for m in wio.requests[0]["requests"][0]["messages"]] == [
+        "user",
+        "assistant",
+    ]
+
+
+def test_normalize_context_strips_nul_and_surrogates():
+    raw = "  \x00热词\ud800一，\udfff热词二\x00  "
+    cleaned = _normalize_context(raw)
+    assert cleaned == "热词一，热词二"
+    assert "\x00" not in cleaned
+    assert cleaned.encode("utf-8") == "热词一，热词二".encode("utf-8")
+    assert _normalize_context("\x00\ud800\udfff   ") is None
+
+
+def test_normalize_context_truncates_utf8_safely_at_delimiter(caplog):
+    # "词一，词二，词三" -> each CJK/fullwidth char is 3 bytes:
+    # "词一，" = 9 bytes, "词一，词二" = 15 bytes, "词一，词二，" = 18 bytes,
+    # "词一，词二，词" = 21 bytes.
+    text = "词一，词二，词三"
+    with caplog.at_level("WARNING"):
+        truncated = _normalize_context(text, max_bytes=22)
+    assert truncated == "词一，词二"
+    assert len(truncated.encode("utf-8")) <= 22
+    assert any("Truncating ASR context" in r.message for r in caplog.records)
+
+    # ASCII comma delimiter.
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        ascii_trunc = _normalize_context("alpha,beta,gamma,delta", max_bytes=13)
+    assert ascii_trunc == "alpha,beta"
+    assert len(ascii_trunc.encode("utf-8")) <= 13
+    assert any("Truncating ASR context" in r.message for r in caplog.records)
+
+    # Multi-byte characters with no delimiter never split a UTF-8 sequence.
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        no_delim = _normalize_context("一二三四五六", max_bytes=10)
+    assert no_delim == "一二三"
+    assert len(no_delim.encode("utf-8")) == 9
+
+    # Config max_context_bytes is enforced on transcribe_worker & create_stream.
+    wio = _FakeWorkerIO()
+    backend = _make_backend(
+        TRTEdgeLLMASRConfig(stream_mode="worker", max_context_bytes=12),
+        worker_io=wio,
+        supports_stream_context=True,
+    )
+    stream = backend.create_stream(language="zh", stream_options={"context": "a,b,c,d,e,f,g,h"})
+    assert len(wio.requests[0]["context"].encode("utf-8")) <= 12
+    assert stream.context_applied is True
+
+    wio.requests.clear()
+    backend._transcribe_worker("/tmp/mel.safetensors", 0.01, "zh", context="一二三四五六")
+    sys_msg = wio.requests[0]["requests"][0]["messages"][0]
+    assert sys_msg["role"] == "system"
+    assert sys_msg["content"] == "一二三四"
+    assert len(sys_msg["content"].encode("utf-8")) <= 12
+
+
+def test_parse_min_single_segment_s_handles_overflow_error(caplog):
+    with caplog.at_level("WARNING"):
+        assert _parse_min_single_segment_s(10**1000) is None
+    assert any("min_single_segment_s" in r.message for r in caplog.records)
+
+
+def test_min_single_segment_s_zero_guards_sub_10ms_audio():
+    backend = _make_backend(
+        TRTEdgeLLMASRConfig(
+            stream_mode="accumulate",
+            min_single_segment_s=0.0,
+            request_audio_wav=False,
+        )
+    )
+    tiny = _voiced_audio(0.005)  # 5ms = 80 samples (< 160-sample HOP_LENGTH)
+    tiny_wav = _float_audio_to_wav_bytes(tiny, 16000)
+
+    # Direct transcribe() must guard before audio_bytes_to_mel (no 0-frame ValueError).
+    res = backend.transcribe(tiny_wav, language="zh")
+    assert res.text == ""
+    assert res.language is None
+    assert res.meta.get("skipped_short_audio") is True
+
+    # Also with offline_segment_enabled=False.
+    backend_no_seg = _make_backend(
+        TRTEdgeLLMASRConfig(
+            stream_mode="accumulate",
+            min_single_segment_s=0.0,
+            offline_segment_enabled=False,
+            request_audio_wav=False,
+        )
+    )
+    res2 = backend_no_seg.transcribe(tiny_wav, language="zh")
+    assert res2.text == ""
+    assert res2.language is None
+    assert res2.meta.get("skipped_short_audio") is True
+
+    # Accumulating stream finalize() with min_single_segment_s=0.0 returns empty safely.
+    stream = backend.create_stream(
+        language="zh", stream_options={"min_single_segment_s": 0.0}
+    )
+    stream.accept_waveform(16000, tiny)
+    assert stream.finalize() == ("", None)
 
 
 # ── 2. transcribe() & _transcribe_worker() system message injection ───────────
@@ -371,6 +657,8 @@ def test_accumulating_stream_options_override_min_single_segment_s_and_context(
             "vad_endpoint_silence_ms": 1200,
         },
     )
+    assert s2.supports_stream_context is True
+    assert s2.context_applied is True
     s2.accept_waveform(16000, _voiced_audio(0.25))
     text, lang = s2.finalize()
     assert text == "好的"
@@ -383,6 +671,8 @@ def test_accumulating_stream_options_override_min_single_segment_s_and_context(
         language="zh",
         stream_options={"min_single_segment_s": 0.0, "context": "   "},
     )
+    assert s3.supports_stream_context is True
+    assert s3.context_applied is False
     s3.accept_waveform(16000, _voiced_audio(0.05))
     assert s3.finalize() == ("好的", "Chinese")
     assert calls == [{"language": "zh", "kwargs": {}}]
@@ -412,31 +702,82 @@ def test_asr_session_manager_forwards_stream_options_to_trt_backend(monkeypatch)
     assert stream._min_single_segment_s == pytest.approx(0.18)
 
 
-# ── 4. Worker streaming mode, begin["context"], max_slots & OWNS_RESOURCES ───
+# ── 4. Worker streaming mode, ready capability bit, max_slots & OWNS_RESOURCES
 
 
-def test_streaming_worker_mode_sends_begin_context_and_preserves_contracts(monkeypatch):
+@pytest.mark.parametrize(
+    "ready_extra,expected",
+    [
+        ({}, False),
+        ({"supports_stream_context": False}, False),
+        ({"supports_stream_context": 1}, False),
+        ({"supports_stream_context": "true"}, False),
+        ({"supports_stream_context": True}, True),
+    ],
+)
+def test_ensure_worker_parses_supports_stream_context_and_uses_utf8(
+    monkeypatch, ready_extra, expected
+):
+    popen_kwargs: dict = {}
+
+    def fake_popen(cmd, **kwargs):
+        popen_kwargs.update(kwargs)
+        return _FakePopen({"event": "ready", **ready_extra})
+
+    class _DummyWIO:
+        def __init__(self, worker, **_kwargs):
+            self.worker = worker
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(asr_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(asr_mod, "WorkerIO", _DummyWIO)
+
+    backend = TRTEdgeLLMASRBackend(TRTEdgeLLMASRConfig(worker_binary="fake-worker"))
+    assert backend.supports_stream_context is False
+    with backend._worker_lock:
+        backend._ensure_worker()
+    assert popen_kwargs.get("text") is True
+    assert popen_kwargs.get("encoding") == "utf-8"
+    assert backend.supports_stream_context is expected
+    assert backend.runtime_diagnostics()["supports_stream_context"] is expected
+
+    backend.restart_worker()
+    assert backend.supports_stream_context is False
+
+
+def test_streaming_worker_mode_unsupported_context_warns_and_preserves_fallback(
+    monkeypatch, caplog
+):
     wio = _FakeWorkerIO()
     backend = _make_backend(
         TRTEdgeLLMASRConfig(stream_mode="worker", max_slots=2),
         worker_io=wio,
+        supports_stream_context=False,
     )
 
     cap = backend.concurrency_capability()
     assert cap.supports_parallel is True
     assert cap.max_concurrent == 2
+    assert backend.supports_stream_context is False
 
-    # Non-empty context populates begin["context"] without switching stream class.
-    s_ctx = backend.create_stream(
-        language="zh",
-        stream_options={"context": "  流式热词  ", "min_single_segment_s": 0.15},
-    )
+    # Worker without supports_stream_context: warn, keep begin["context"] == "",
+    # report context_applied == False, and keep context for offline rescue.
+    with caplog.at_level("WARNING"):
+        s_ctx = backend.create_stream(
+            language="zh",
+            stream_options={"context": "  流式热词  ", "min_single_segment_s": 0.15},
+        )
     assert isinstance(s_ctx, _TRTEdgeLLMStreamingASRStream)
+    assert s_ctx.supports_stream_context is False
+    assert s_ctx.context_applied is False
     assert wio.requests[0]["event"] == "begin"
-    assert wio.requests[0]["context"] == "流式热词"
+    assert wio.requests[0]["context"] == ""
     assert wio.requests[0]["force_language"] == "zh"
+    assert any("supports_stream_context" in r.message for r in caplog.records)
 
-    # Empty-final offline rescue forwards context to backend.transcribe.
+    # Empty-final offline rescue still forwards context to backend.transcribe.
     rescue_calls: list[dict] = []
 
     def fake_transcribe(wav_bytes, language="auto", **kwargs):
@@ -449,18 +790,49 @@ def test_streaming_worker_mode_sends_begin_context_and_preserves_contracts(monke
     assert text == "流式兜底"
     assert lang == "Chinese"
     assert rescue_calls == [{"language": "zh", "kwargs": {"context": "流式热词"}}]
-    # finalize() closes stream cleanly.
+    assert s_ctx.context_applied is False
     assert s_ctx._closed is True
 
     # Blank/absent context keeps begin["context"] == "" (byte-identical legacy).
     wio.requests.clear()
     s_plain = backend.create_stream(language="auto")
     assert isinstance(s_plain, _TRTEdgeLLMStreamingASRStream)
+    assert s_plain.context_applied is False
     assert wio.requests[0]["event"] == "begin"
     assert wio.requests[0]["context"] == ""
     assert "force_language" not in wio.requests[0]
     s_plain.close()
     assert any(req.get("event") == "end" for req in wio.requests)
+
+
+def test_streaming_worker_mode_supported_context_sends_begin_context(caplog):
+    wio = _FakeWorkerIO()
+    backend = _make_backend(
+        TRTEdgeLLMASRConfig(stream_mode="worker", max_slots=2),
+        worker_io=wio,
+        supports_stream_context=True,
+    )
+    assert backend.supports_stream_context is True
+
+    with caplog.at_level("WARNING"):
+        s_ctx = backend.create_stream(
+            language="zh",
+            stream_options={"context": "  流式热词  "},
+        )
+    assert isinstance(s_ctx, _TRTEdgeLLMStreamingASRStream)
+    assert s_ctx.supports_stream_context is True
+    assert s_ctx.context_applied is True
+    assert wio.requests[0]["event"] == "begin"
+    assert wio.requests[0]["context"] == "流式热词"
+    assert not any("supports_stream_context" in r.message for r in caplog.records)
+    s_ctx.close()
+
+    wio.requests.clear()
+    s_empty = backend.create_stream(language="zh", stream_options={"context": "   "})
+    assert s_empty.supports_stream_context is True
+    assert s_empty.context_applied is False
+    assert wio.requests[0]["context"] == ""
+    s_empty.close()
 
 
 def test_owns_resources_contract_preserved():
