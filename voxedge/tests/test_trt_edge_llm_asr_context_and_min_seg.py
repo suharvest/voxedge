@@ -22,6 +22,7 @@ import io
 import json
 import math
 import threading
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -71,6 +72,8 @@ class _FakeWorkerIO:
 
 
 class _FakeProcess:
+    pid = 4242
+
     def poll(self):
         return None
 
@@ -833,6 +836,875 @@ def test_streaming_worker_mode_supported_context_sends_begin_context(caplog):
     assert s_empty.context_applied is False
     assert wio.requests[0]["context"] == ""
     s_empty.close()
+
+
+def test_normalize_context_strips_control_chars_and_preserves_newlines_tabs():
+    assert _normalize_context("a\x01b\x1b\x7f\x85c\r\nd\te") == "abc\nd\te"
+    assert _normalize_context("a\rb") == "ab"
+    assert _normalize_context("a\rb,c", max_bytes=2) == "ab"
+    assert _normalize_context("a\r\nb") == "a\nb"
+    assert _normalize_context("\x00\x01\x1b\x7f\x85\r   ") is None
+
+
+def test_normalize_context_exact_delimiter_boundary_preserves_complete_hotwords(caplog):
+    # Exact-fit ASCII delimiter boundary ("a,b" == 3 bytes followed by ",").
+    with caplog.at_level("WARNING"):
+        assert _normalize_context("a,b,c", max_bytes=3) == "a,b"
+
+    # Exact-fit fullwidth Chinese comma boundary ("词一，词二" == 15 bytes, followed by "，").
+    text = "词一，词二，词三"
+    assert _normalize_context(text, max_bytes=15) == "词一，词二"
+    # 16 bytes cuts 1 byte into the 3-byte fullwidth comma: still ends cleanly at "词一，词二".
+    assert _normalize_context(text, max_bytes=16) == "词一，词二"
+    # 18 bytes includes the trailing fullwidth comma: trailing comma is stripped cleanly.
+    assert _normalize_context(text, max_bytes=18) == "词一，词二"
+    # Cap smaller than first multi-byte char returns None cleanly.
+    assert _normalize_context("一二", max_bytes=2) is None
+
+
+def _install_scripted_worker_factory(monkeypatch, ready_payloads: list[dict | Exception]):
+    """Patch subprocess.Popen and WorkerIO to script sequential worker launches."""
+    procs: list[_FakePopen] = []
+    wios: list[_FakeWorkerIO] = []
+    idx = {"n": 0}
+
+    def fake_popen(cmd, **kwargs):
+        item = ready_payloads[idx["n"]]
+        idx["n"] += 1
+        if isinstance(item, Exception):
+            raise item
+        proc = _FakePopen(item, pid=5000 + idx["n"])
+        procs.append(proc)
+        return proc
+
+    class _ScriptedWorkerIO(_FakeWorkerIO):
+        def __init__(self, worker, **kwargs):
+            super().__init__()
+            self.worker = worker
+            self.telemetry_callback = kwargs.get("telemetry_callback")
+            self.closed = False
+            wios.append(self)
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(asr_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(asr_mod, "WorkerIO", _ScriptedWorkerIO)
+    return procs, wios
+
+
+def test_streaming_worker_restart_rebinds_stream_context_capability(monkeypatch, caplog):
+    """After restart_worker(), the first context stream must bind to the respawned worker."""
+    _procs, wios = _install_scripted_worker_factory(
+        monkeypatch,
+        [
+            {"event": "ready", "supports_stream_context": True},
+            {"event": "ready", "supports_stream_context": True},
+        ],
+    )
+    backend = TRTEdgeLLMASRBackend(
+        TRTEdgeLLMASRConfig(stream_mode="worker", worker_binary="fake-worker")
+    )
+    backend._ready = True
+    with backend._worker_lock:
+        backend._ensure_worker()
+    assert backend.supports_stream_context is True
+
+    backend.restart_worker()
+    assert backend.supports_stream_context is False
+
+    # First stream after restart triggers lazy _ensure_worker() inside _begin().
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        stream = backend.create_stream(
+            language="zh", stream_options={"context": "重启热词"}
+        )
+    assert backend.supports_stream_context is True
+    assert stream.supports_stream_context is True
+    assert stream.context_applied is True
+    assert wios[-1].requests[0]["event"] == "begin"
+    assert wios[-1].requests[0]["context"] == "重启热词"
+    assert not any("supports_stream_context" in r.message for r in caplog.records)
+    stream.close()
+
+
+def test_streaming_worker_idle_crash_rebinds_capability_both_directions(monkeypatch, caplog):
+    """Idle worker death followed by replacement must match the replacement's capability."""
+    procs, wios = _install_scripted_worker_factory(
+        monkeypatch,
+        [
+            {"event": "ready", "supports_stream_context": True},
+            {"event": "ready"},  # unsupported replacement
+            {"event": "ready", "supports_stream_context": True},  # supported replacement
+        ],
+    )
+    backend = TRTEdgeLLMASRBackend(
+        TRTEdgeLLMASRConfig(stream_mode="worker", worker_binary="fake-worker")
+    )
+    backend._ready = True
+    with backend._worker_lock:
+        backend._ensure_worker()
+    assert backend.supports_stream_context is True
+
+    # Worker #1 dies while idle (no _clear_worker_if_current called).
+    procs[0]._returncode = 1
+    assert backend.supports_stream_context is False
+
+    # Replacement #2 is unsupported -> must NOT send begin["context"] and must warn.
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        s_downgraded = backend.create_stream(
+            language="zh", stream_options={"context": "降级热词"}
+        )
+    assert backend.supports_stream_context is False
+    assert s_downgraded.supports_stream_context is False
+    assert s_downgraded.context_applied is False
+    assert wios[1].requests[0]["context"] == ""
+    assert any("supports_stream_context" in r.message for r in caplog.records)
+    s_downgraded.close()
+
+    # Worker #2 dies while idle -> replacement #3 IS supported -> must send context.
+    procs[1]._returncode = 1
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        s_upgraded = backend.create_stream(
+            language="zh", stream_options={"context": "升级热词"}
+        )
+    assert backend.supports_stream_context is True
+    assert s_upgraded.supports_stream_context is True
+    assert s_upgraded.context_applied is True
+    assert wios[2].requests[0]["context"] == "升级热词"
+    assert not any("supports_stream_context" in r.message for r in caplog.records)
+    s_upgraded.close()
+
+
+def test_streaming_worker_rotation_renegotiates_capability_on_replacement(
+    monkeypatch, caplog
+):
+    """_rotate_segment() calling _begin() must renegotiate against a replaced worker."""
+    procs, wios = _install_scripted_worker_factory(
+        monkeypatch,
+        [
+            {"event": "ready", "supports_stream_context": True},
+            {"event": "ready"},  # unsupported replacement before rotation
+            {"event": "ready", "supports_stream_context": True},  # supported again
+        ],
+    )
+    backend = TRTEdgeLLMASRBackend(
+        TRTEdgeLLMASRConfig(stream_mode="worker", worker_binary="fake-worker")
+    )
+    backend._ready = True
+    with backend._worker_lock:
+        backend._ensure_worker()
+
+    stream = backend.create_stream(
+        language="zh", stream_options={"context": "轮转热词"}
+    )
+    assert stream.supports_stream_context is True
+    assert stream.context_applied is True
+    assert wios[0].requests[0]["context"] == "轮转热词"
+
+    # Simulate worker #1 dying right after segment 1's final chunk returns,
+    # before rotation's next _begin().
+    orig_send_chunk = stream._send_chunk
+
+    def send_chunk_then_crash(*, last: bool):
+        resp = orig_send_chunk(last=last)
+        procs[0]._returncode = 1
+        return resp
+
+    monkeypatch.setattr(stream, "_send_chunk", send_chunk_then_crash)
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        stream._rotate_segment()
+    assert stream.supports_stream_context is False
+    assert stream.context_applied is False
+    assert wios[1].requests[0]["event"] == "begin"
+    assert wios[1].requests[0]["context"] == ""
+    assert any("supports_stream_context" in r.message for r in caplog.records)
+
+    # Now worker #2 dies before next rotation and worker #3 supports context again.
+    def send_chunk_then_upgrade(*, last: bool):
+        resp = orig_send_chunk(last=last)
+        procs[1]._returncode = 1
+        return resp
+
+    monkeypatch.setattr(stream, "_send_chunk", send_chunk_then_upgrade)
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        stream._rotate_segment()
+    assert stream.supports_stream_context is True
+    assert stream.context_applied is True
+    assert wios[2].requests[0]["event"] == "begin"
+    assert wios[2].requests[0]["context"] == "轮转热词"
+    assert not any("supports_stream_context" in r.message for r in caplog.records)
+    stream.close()
+
+
+def test_failed_replacement_and_live_failure_clear_stale_stream_context_diagnostics(
+    monkeypatch,
+):
+    """Dead-worker replacement failure and live-worker failure never report stale True."""
+    procs, wios = _install_scripted_worker_factory(
+        monkeypatch,
+        [
+            {"event": "ready", "supports_stream_context": True},
+            {"event": "not_ready"},  # bad handshake on replacement
+            OSError("spawn failed"),  # launch exception
+        ],
+    )
+    backend = TRTEdgeLLMASRBackend(
+        TRTEdgeLLMASRConfig(stream_mode="worker", worker_binary="fake-worker")
+    )
+    backend._ready = True
+    with backend._worker_lock:
+        backend._ensure_worker()
+    assert backend.supports_stream_context is True
+    assert backend.runtime_diagnostics()["supports_stream_context"] is True
+
+    # Worker dies while idle -> diagnostics immediately drop stale provenance
+    # even BEFORE replacement runs.
+    procs[0]._returncode = 1
+    idle_dead_diag = backend.runtime_diagnostics()
+    assert backend.supports_stream_context is False
+    assert idle_dead_diag["supports_stream_context"] is False
+    assert idle_dead_diag["validated_ready"] == {}
+
+    # Replacement fails handshake -> stale metadata stays cleared.
+    with pytest.raises(RuntimeError, match="did not become ready"):
+        with backend._worker_lock:
+            backend._ensure_worker()
+    diag = backend.runtime_diagnostics()
+    assert backend.supports_stream_context is False
+    assert diag["supports_stream_context"] is False
+    assert diag["validated_ready"] == {}
+
+    # Launch exception also leaves capability False and validated_ready empty.
+    with pytest.raises(OSError, match="spawn failed"):
+        with backend._worker_lock:
+            backend._ensure_worker()
+    assert backend.supports_stream_context is False
+    assert backend.runtime_diagnostics()["validated_ready"] == {}
+
+    # Live-but-failed worker clears both supports_stream_context and validated_ready.
+    wio_live = _FakeWorkerIO()
+    live_be = _make_backend(
+        TRTEdgeLLMASRConfig(stream_mode="worker"),
+        worker_io=wio_live,
+        supports_stream_context=True,
+    )
+    live_be._worker_ready_meta = {"event": "ready", "supports_stream_context": True}
+    assert live_be.supports_stream_context is True
+    assert live_be.runtime_diagnostics()["validated_ready"]["supports_stream_context"] is True
+    live_be._clear_worker_if_current(live_be._worker, wio_live, reason="broken pipe")
+    assert live_be._worker_failed is True
+    assert live_be.supports_stream_context is False
+    live_diag = live_be.runtime_diagnostics()
+    assert live_diag["supports_stream_context"] is False
+    assert live_diag["validated_ready"] == {}
+
+
+def test_failed_workerio_init_never_pairs_new_capability_with_retired_transport(
+    monkeypatch,
+):
+    """If WorkerIO() raises after a valid replacement handshake, the retired
+    transport must NOT remain installed and no capability may be advertised."""
+    procs: list[_FakePopen] = []
+    wios: list[_FakeWorkerIO] = []
+    launch_n = {"n": 0}
+
+    def fake_popen(cmd, **kwargs):
+        launch_n["n"] += 1
+        proc = _FakePopen(
+            {"event": "ready", "supports_stream_context": True},
+            pid=6000 + launch_n["n"],
+        )
+        procs.append(proc)
+        return proc
+
+    class _FlakyWorkerIO(_FakeWorkerIO):
+        def __init__(self, worker, **_kwargs):
+            if launch_n["n"] == 2:
+                raise RuntimeError("reader thread start failed")
+            super().__init__()
+            self.worker = worker
+            wios.append(self)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(asr_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(asr_mod, "WorkerIO", _FlakyWorkerIO)
+
+    backend = TRTEdgeLLMASRBackend(
+        TRTEdgeLLMASRConfig(stream_mode="worker", worker_binary="fake-worker")
+    )
+    backend._ready = True
+    with backend._worker_lock:
+        backend._ensure_worker()
+    assert backend.supports_stream_context is True
+    assert len(wios) == 1
+
+    # Worker #1 dies while idle; replacement #2 succeeds handshake but WorkerIO raises.
+    procs[0]._returncode = 1
+    with pytest.raises(RuntimeError, match="reader thread start failed"):
+        backend.create_stream(language="zh", stream_options={"context": "hot"})
+
+    assert backend._wio is None
+    assert backend.supports_stream_context is False
+    diag = backend.runtime_diagnostics()
+    assert diag["supports_stream_context"] is False
+    assert diag["validated_ready"] == {}
+    # Retired WorkerIO #1 must never have received the new stream's begin request.
+    assert wios[0].requests == []
+
+
+def test_workerio_init_and_teardown_thread_exhaustion_cleans_up_and_preserves_error(
+    monkeypatch, tmp_path
+):
+    """Consecutive Thread.start() failures in WorkerIO init and teardown must
+    escalate to terminate(), leave no pending drain/stdin entries, preserve the
+    original WorkerIO error, and reject preload() retries against a live survivor."""
+    import subprocess as _subprocess
+
+    class _StubbornPopen(_FakePopen):
+        def __init__(self, ready_payload: dict, *, pid: int, survive_terminate: bool):
+            super().__init__(ready_payload, pid=pid)
+            self._survive_terminate = survive_terminate
+            self.events: list[str] = []
+
+        def terminate(self):
+            self.events.append("terminate")
+            if not self._survive_terminate:
+                self._returncode = -15
+
+        def wait(self, timeout=None):
+            self.events.append("wait")
+            if self._returncode is not None:
+                return self._returncode
+            raise _subprocess.TimeoutExpired(cmd="fake-worker", timeout=timeout or 0.0)
+
+    orig_start = threading.Thread.start
+
+    def fail_workerio_and_teardown_threads(self):
+        if self.name in (
+            "worker-io-stdout",
+            "asr-worker-teardown-drain-stdout",
+            "asr-worker-teardown-drain-stderr",
+            "asr-owned-stdin-close",
+        ):
+            raise RuntimeError(f"cannot start {self.name}")
+        return orig_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_workerio_and_teardown_threads)
+
+    # Case 1: Child ignores EOF wait -> escalates to terminate() -> exits cleanly.
+    procs_exit: list[_StubbornPopen] = []
+
+    def fake_popen_exit(cmd, **kwargs):
+        proc = _StubbornPopen(
+            {"event": "ready", "supports_stream_context": True},
+            pid=7001,
+            survive_terminate=False,
+        )
+        procs_exit.append(proc)
+        return proc
+
+    monkeypatch.setattr(asr_mod.subprocess, "Popen", fake_popen_exit)
+    be_exit = TRTEdgeLLMASRBackend(
+        TRTEdgeLLMASRConfig(stream_mode="worker", worker_binary="fake-worker")
+    )
+    be_exit._ready = True
+    with pytest.raises(RuntimeError, match="cannot start worker-io-stdout"):
+        with be_exit._worker_lock:
+            be_exit._ensure_worker()
+
+    assert procs_exit[0].events == ["wait", "terminate", "wait"]
+    assert procs_exit[0].poll() == -15
+    assert be_exit._ready is False
+    assert be_exit._worker is None
+    assert be_exit._wio is None
+    assert be_exit._worker_failed is False
+    assert be_exit.supports_stream_context is False
+    assert be_exit._stdout_drain_pending == {}
+    assert be_exit._stdin_close_pending == {}
+    assert be_exit.runtime_diagnostics()["validated_ready"] == {}
+
+    # Case 2: Child survives terminate() -> stays owned fail-closed; retrying
+    # preload() must reject without restoring readiness or spawning a 2nd process.
+    worker_bin = tmp_path / "qwen3_asr_worker"
+    plugin = tmp_path / "plugin.so"
+    engine_dir = tmp_path / "llm"
+    audio_dir = tmp_path / "audio_enc"
+    (audio_dir / "audio").mkdir(parents=True)
+    engine_dir.mkdir(parents=True)
+    worker_bin.write_text("", encoding="utf-8")
+    plugin.write_text("", encoding="utf-8")
+    (engine_dir / "config.json").write_text("{}", encoding="utf-8")
+    (engine_dir / "llm.engine").write_text("", encoding="utf-8")
+    (audio_dir / "audio" / "config.json").write_text("{}", encoding="utf-8")
+    (audio_dir / "audio" / "audio_encoder.engine").write_text("", encoding="utf-8")
+
+    procs_survive: list[_StubbornPopen] = []
+
+    def fake_popen_survive(cmd, **kwargs):
+        proc = _StubbornPopen(
+            {"event": "ready", "supports_stream_context": True},
+            pid=7100 + len(procs_survive) + 1,
+            survive_terminate=True,
+        )
+        procs_survive.append(proc)
+        return proc
+
+    monkeypatch.setattr(asr_mod.subprocess, "Popen", fake_popen_survive)
+    be_survive = TRTEdgeLLMASRBackend(
+        TRTEdgeLLMASRConfig(
+            worker_binary=str(worker_bin),
+            plugin_path=str(plugin),
+            engine_dir=str(engine_dir),
+            audio_encoder_dir=str(audio_dir),
+            stream_mode="worker",
+            request_audio_wav=True,
+            worker_warmup=False,
+        )
+    )
+    with pytest.raises(RuntimeError, match="cannot start worker-io-stdout"):
+        be_survive.preload()
+
+    assert len(procs_survive) == 1
+    assert procs_survive[0].events == ["wait", "terminate", "wait"]
+    assert procs_survive[0].poll() is None
+    assert be_survive.is_ready() is False
+    assert be_survive._worker is procs_survive[0]
+    assert be_survive._wio is None
+    assert be_survive._worker_failed is True
+    assert be_survive.supports_stream_context is False
+    assert be_survive._stdout_drain_pending == {}
+    assert be_survive._stdin_close_pending == {}
+
+    # Retrying preload() against the live failed survivor must fail closed and
+    # must NOT spawn a second worker or restore is_ready().
+    with pytest.raises(RuntimeError, match="ASR worker unavailable after preload"):
+        be_survive.preload()
+    assert len(procs_survive) == 1
+    assert be_survive.is_ready() is False
+    assert be_survive._worker is procs_survive[0]
+    assert be_survive._worker_failed is True
+    assert be_survive.supports_stream_context is False
+
+
+def test_runtime_diagnostics_is_coherent_across_concurrent_replacement(monkeypatch):
+    """runtime_diagnostics() must never mix worker_pid/alive/capability from one
+    worker generation with validated_ready or IFB health/traces from another,
+    and delayed telemetry from a retired WorkerIO must be ignored."""
+    procs, wios = _install_scripted_worker_factory(
+        monkeypatch,
+        [
+            {"event": "ready"},  # Worker #1 (pid 5001, unsupported)
+            {"event": "ready", "supports_stream_context": True},  # Worker #2 (pid 5002)
+        ],
+    )
+    backend = TRTEdgeLLMASRBackend(
+        TRTEdgeLLMASRConfig(stream_mode="worker", worker_binary="fake-worker")
+    )
+    backend._ready = True
+    with backend._worker_lock:
+        backend._ensure_worker()
+    assert procs[0].pid == 5001
+    wios[0].telemetry_callback({"type": "asr_ifb_health", "source_pid": 5001})
+    wios[0].telemetry_callback({"type": "asr_ifb_trace", "source_pid": 5001})
+
+    # Pause inside procs[0].poll() while a second thread attempts replacement.
+    poll_entered = threading.Event()
+    release_poll = threading.Event()
+    orig_poll = procs[0].poll
+
+    def blocking_poll():
+        if procs[0]._returncode is not None and not poll_entered.is_set():
+            poll_entered.set()
+            release_poll.wait(timeout=2.0)
+        return orig_poll()
+
+    procs[0]._returncode = 1
+    procs[0].poll = blocking_poll
+
+    diag_box: dict = {}
+
+    def reader():
+        diag_box["diag"] = backend.runtime_diagnostics()
+
+    def replacer():
+        with backend._worker_lock:
+            backend._ensure_worker()
+        wios[1].telemetry_callback({"type": "asr_ifb_health", "source_pid": 5002})
+        wios[1].telemetry_callback({"type": "asr_ifb_trace", "source_pid": 5002})
+
+    t_diag = threading.Thread(target=reader)
+    t_diag.start()
+    assert poll_entered.wait(timeout=2.0)
+
+    t_replace = threading.Thread(target=replacer)
+    t_replace.start()
+    time.sleep(0.05)
+    release_poll.set()
+    t_diag.join(timeout=2.0)
+    t_replace.join(timeout=2.0)
+
+    diag = diag_box["diag"]
+    # Snapshot must describe a single coherent worker generation across ALL fields.
+    if diag["worker_pid"] == 5001:
+        assert diag["worker_alive"] is False
+        assert diag["supports_stream_context"] is False
+        assert diag["validated_ready"] == {}
+        assert diag["latest_asr_ifb_health"] is None
+        assert diag["asr_ifb_traces"] == []
+    else:
+        assert diag["worker_pid"] == 5002
+        assert diag["worker_alive"] is True
+        assert diag["supports_stream_context"] is True
+        assert diag["validated_ready"]["supports_stream_context"] is True
+        if diag["latest_asr_ifb_health"] is not None:
+            assert diag["latest_asr_ifb_health"]["source_pid"] == 5002
+
+    # Delayed telemetry from retired Worker #1 must NOT contaminate Worker #2.
+    wios[0].telemetry_callback({"type": "asr_ifb_health", "source_pid": 5001})
+    wios[0].telemetry_callback({"type": "asr_ifb_trace", "source_pid": 5001})
+    diag_after = backend.runtime_diagnostics()
+    assert diag_after["worker_pid"] == 5002
+    assert diag_after["latest_asr_ifb_health"]["source_pid"] == 5002
+    assert all(t["source_pid"] == 5002 for t in diag_after["asr_ifb_traces"])
+
+
+def test_preload_readiness_publication_is_atomic_with_worker_failure(
+    monkeypatch, tmp_path
+):
+    """preload() MUST publish _ready=True while holding _worker_lock so a
+    concurrent _clear_worker_if_current() cannot be overwritten back to ready=True."""
+    worker_bin = tmp_path / "qwen3_asr_worker"
+    plugin = tmp_path / "plugin.so"
+    engine_dir = tmp_path / "llm"
+    audio_dir = tmp_path / "audio_enc"
+    (audio_dir / "audio").mkdir(parents=True)
+    engine_dir.mkdir(parents=True)
+    worker_bin.write_text("", encoding="utf-8")
+    plugin.write_text("", encoding="utf-8")
+    (engine_dir / "config.json").write_text("{}", encoding="utf-8")
+    (engine_dir / "llm.engine").write_text("", encoding="utf-8")
+    (audio_dir / "audio" / "config.json").write_text("{}", encoding="utf-8")
+    (audio_dir / "audio" / "audio_encoder.engine").write_text("", encoding="utf-8")
+
+    procs, wios = _install_scripted_worker_factory(
+        monkeypatch,
+        [{"event": "ready", "supports_stream_context": True}],
+    )
+    backend = TRTEdgeLLMASRBackend(
+        TRTEdgeLLMASRConfig(
+            worker_binary=str(worker_bin),
+            plugin_path=str(plugin),
+            engine_dir=str(engine_dir),
+            audio_encoder_dir=str(audio_dir),
+            stream_mode="worker",
+            request_audio_wav=True,
+            worker_warmup=False,
+        )
+    )
+
+    # Instrument _worker_lock to deterministically assert that _ready is ALREADY
+    # True at the exact moment preload() releases _worker_lock (fails 100%
+    # deterministically if _ready = True is ever moved outside the lock).
+    real_lock = backend._worker_lock
+    ready_on_release: list[bool] = []
+
+    class _CheckingLock:
+        def acquire(self, *args, **kwargs):
+            return real_lock.acquire(*args, **kwargs)
+
+        def release(self):
+            ready_on_release.append(backend._ready)
+            return real_lock.release()
+
+        def __enter__(self):
+            real_lock.acquire()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            self.release()
+            return False
+
+    backend._worker_lock = _CheckingLock()  # type: ignore[assignment]
+    backend.preload()
+    assert backend.is_ready() is True
+    assert ready_on_release == [True]
+
+    # Also exercise deterministic concurrent failure right after preload validation:
+    # hold inside the release hook until the failure thread is blocked on the
+    # lock, then let failure run and assert final state is fail-closed.
+    backend._ready = False
+    ready_on_release.clear()
+    errors: list[BaseException] = []
+
+    def run_preload():
+        try:
+            backend.preload()
+        except BaseException as exc:
+            errors.append(exc)
+
+    def run_fail():
+        try:
+            backend._clear_worker_if_current(
+                procs[0], wios[0], reason="concurrent broken pipe"
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    poll_hit = threading.Event()
+    release_poll = threading.Event()
+    orig_poll = procs[0].poll
+    poll_count = {"n": 0}
+
+    def intercepted_poll():
+        poll_count["n"] += 1
+        if poll_count["n"] == 2 and not poll_hit.is_set():
+            poll_hit.set()
+            release_poll.wait(timeout=2.0)
+        return orig_poll()
+
+    procs[0].poll = intercepted_poll
+    t_preload = threading.Thread(target=run_preload)
+    t_preload.start()
+    assert poll_hit.wait(timeout=2.0)
+
+    t_fail = threading.Thread(target=run_fail)
+    t_fail.start()
+    release_poll.set()
+    t_preload.join(timeout=2.0)
+    t_fail.join(timeout=2.0)
+
+    assert not t_preload.is_alive()
+    assert not t_fail.is_alive()
+    assert errors == []
+    # Preload released _worker_lock with _ready already True; failure then
+    # transitioned atomically to _worker_failed=True, _ready=False.
+    assert ready_on_release[0] is True
+    assert backend._worker_failed is True
+    assert backend.is_ready() is False
+    assert backend.supports_stream_context is False
+
+
+@pytest.mark.parametrize("failure_mode", ["stderr_thread", "stdout_readline"])
+@pytest.mark.parametrize("survive_terminate", [False, True])
+def test_post_spawn_stderr_and_readline_failures_run_fail_closed_cleanup(
+    monkeypatch, failure_mode, survive_terminate
+):
+    """Post-spawn failures (stderr drainer Thread.start or stdout.readline decode
+    error) must run bounded cleanup, clear stale readiness, preserve the original
+    error, and retain/clear ownership accurately for both exit and survivor cases."""
+    import subprocess as _subprocess
+
+    class _PostSpawnPopen(_FakePopen):
+        def __init__(self, pid: int):
+            super().__init__({"event": "ready", "supports_stream_context": True}, pid=pid)
+            self.events: list[str] = []
+            if failure_mode == "stdout_readline":
+                self.stdout = SimpleNamespace(
+                    closed=False,
+                    readline=self._boom_readline,
+                    __iter__=lambda _self: iter(()),
+                )
+
+        def _boom_readline(self):
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+        def terminate(self):
+            self.events.append("terminate")
+            if not survive_terminate:
+                self._returncode = -15
+
+        def wait(self, timeout=None):
+            self.events.append("wait")
+            if self._returncode is not None:
+                return self._returncode
+            raise _subprocess.TimeoutExpired(cmd="fake-worker", timeout=timeout or 0.0)
+
+    procs: list[_PostSpawnPopen] = []
+
+    def fake_popen(cmd, **kwargs):
+        proc = _PostSpawnPopen(pid=7200 + len(procs) + 1)
+        procs.append(proc)
+        return proc
+
+    orig_start = threading.Thread.start
+    started_helpers: list[threading.Thread] = []
+
+    def intercept_thread_start(self):
+        if failure_mode == "stderr_thread" and self.name in (
+            "trt-edgellm-asr-stderr",
+            "asr-worker-teardown-drain-stdout",
+            "asr-worker-teardown-drain-stderr",
+            "asr-owned-stdin-close",
+        ):
+            raise RuntimeError(f"cannot start {self.name}")
+        res = orig_start(self)
+        if self.name in (
+            "trt-edgellm-asr-stderr",
+            "asr-worker-teardown-drain-stdout",
+            "asr-worker-teardown-drain-stderr",
+            "asr-owned-stdin-close",
+        ):
+            started_helpers.append(self)
+        return res
+
+    monkeypatch.setattr(asr_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(threading.Thread, "start", intercept_thread_start)
+
+    backend = TRTEdgeLLMASRBackend(
+        TRTEdgeLLMASRConfig(stream_mode="worker", worker_binary="fake-worker")
+    )
+    backend._ready = True
+    backend._supports_stream_context = True
+
+    expected_exc = RuntimeError if failure_mode == "stderr_thread" else UnicodeDecodeError
+    with pytest.raises(expected_exc):
+        with backend._worker_lock:
+            backend._ensure_worker()
+
+    # Wait deterministically for any successfully launched asynchronous helper
+    # threads before verifying pending-map cleanup; when thread startup itself
+    # failed (stderr_thread), started_helpers is empty and maps must be empty
+    # immediately.
+    for helper in started_helpers:
+        helper.join(timeout=2.0)
+        assert not helper.is_alive()
+
+    assert procs[0].events == ["wait", "terminate", "wait"]
+    assert backend._ready is False
+    assert backend._wio is None
+    assert backend.supports_stream_context is False
+    assert backend.runtime_diagnostics()["validated_ready"] == {}
+    assert backend._stdout_drain_pending == {}
+    assert backend._stderr_drain_pending == {}
+    assert backend._stdin_close_pending == {}
+    if survive_terminate:
+        assert backend._worker is procs[0]
+        assert backend._worker_failed is True
+    else:
+        assert backend._worker is None
+        assert backend._worker_failed is False
+
+
+def test_surviving_worker_fallback_stderr_drain_keeps_single_reader_across_restarts(
+    monkeypatch,
+):
+    """When only initial trt-edgellm-asr-stderr fails and fallback teardown
+    stderr drainage succeeds against a surviving worker, repeated restart
+    attempts must NOT spawn duplicate stderr reader threads."""
+    import subprocess as _subprocess
+
+    release_stderr = threading.Event()
+    stderr_entered = threading.Event()
+
+    class _BlockingStderr:
+        closed = False
+
+        def __iter__(self):
+            stderr_entered.set()
+            release_stderr.wait(timeout=2.0)
+            return iter(())
+
+    class _SurvivingPopen(_FakePopen):
+        def __init__(self, pid: int):
+            super().__init__({"event": "ready", "supports_stream_context": True}, pid=pid)
+            self.stderr = _BlockingStderr()
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            raise _subprocess.TimeoutExpired(cmd="fake-worker", timeout=timeout or 0.0)
+
+    proc = _SurvivingPopen(pid=7301)
+    monkeypatch.setattr(asr_mod.subprocess, "Popen", lambda cmd, **kw: proc)
+
+    orig_start = threading.Thread.start
+    stderr_drainers: list[threading.Thread] = []
+
+    def fail_only_initial_stderr(self):
+        if self.name == "trt-edgellm-asr-stderr":
+            raise RuntimeError("initial stderr thread failed")
+        if self.name == "asr-worker-teardown-drain-stderr":
+            stderr_drainers.append(self)
+        return orig_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_only_initial_stderr)
+
+    backend = TRTEdgeLLMASRBackend(
+        TRTEdgeLLMASRConfig(stream_mode="worker", worker_binary="fake-worker")
+    )
+    # Keep teardown fast so repeated restarts complete in milliseconds.
+    orig_shutdown = backend._shutdown_owned_worker
+    monkeypatch.setattr(
+        backend,
+        "_shutdown_owned_worker",
+        lambda worker, **kw: orig_shutdown(
+            worker,
+            deadline_monotonic=time.monotonic() + 0.05,
+            stdout_has_reader=kw.get("stdout_has_reader", False),
+        ),
+    )
+
+    try:
+        with pytest.raises(RuntimeError, match="initial stderr thread failed"):
+            with backend._worker_lock:
+                backend._ensure_worker()
+        assert stderr_entered.wait(timeout=2.0)
+        assert len(stderr_drainers) == 1
+        assert stderr_drainers[0].is_alive()
+
+        # Two subsequent restart attempts against the same live survivor must
+        # reuse the single active fallback stderr drainer (no duplicates).
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="survived"):
+                backend.restart_worker()
+
+        assert len(stderr_drainers) == 1
+        assert stderr_drainers[0].is_alive()
+        assert len(backend._stderr_drain_pending) == 1
+    finally:
+        release_stderr.set()
+        for t in stderr_drainers:
+            t.join(timeout=2.0)
+
+    assert backend._stderr_drain_pending == {}
+
+
+def test_wio_close_thread_exhaustion_clears_pending_and_completes_restart(monkeypatch):
+    """If asr-restart-wio-close thread fails to start, _wio_close_pending is
+    cleaned up and restart_worker() still proceeds to bounded shutdown."""
+    procs, wios = _install_scripted_worker_factory(
+        monkeypatch, [{"event": "ready", "supports_stream_context": True}]
+    )
+    backend = TRTEdgeLLMASRBackend(
+        TRTEdgeLLMASRConfig(stream_mode="worker", worker_binary="fake-worker")
+    )
+    backend._ready = True
+    with backend._worker_lock:
+        backend._ensure_worker()
+
+    orig_start = threading.Thread.start
+
+    def fail_wio_close_thread(self):
+        if self.name == "asr-restart-wio-close":
+            raise RuntimeError("cannot start asr-restart-wio-close")
+        return orig_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_wio_close_thread)
+    backend.restart_worker()
+
+    assert backend._worker is None
+    assert backend._wio is None
+    assert backend._wio_close_pending == {}
+    assert backend.supports_stream_context is False
+    assert procs[0].poll() == 0
 
 
 def test_owns_resources_contract_preserved():
